@@ -7,6 +7,7 @@ import axios from 'axios';
 import {
   BadRequestException,
   ForbiddenException,
+  InternalServerErrorException,
 } from '@nestjs/common';
 import {
   ExpensesSpreadsheetService,
@@ -353,31 +354,32 @@ describe('ExpensesService — Privacy Isolation & Transactional Import Commit', 
   it('commitImportedExpenses rejects unknown fields, external paidByUserId, rolls back on error, and sends 1 summary notification for SHARED items', async () => {
     const notificationsSent: any[] = [];
     const persistedRows: any[] = [];
-    let shouldFailSecondInsert = false;
+    let shouldFailBatchInsert = false;
+    let createManyCalls = 0;
+    let capturedTxOptions: any = null;
 
     const prisma: any = {
       user: {
         findUnique: async () => ({ id: 'user-a', name: 'Muriel', householdId: 'hh-1' }),
         findMany: async () => [{ id: 'user-a' }, { id: 'user-b' }],
       },
-      $transaction: async (cb: any) => {
+      $transaction: async (cb: any, opts?: any) => {
+        capturedTxOptions = opts;
         const txStaging: any[] = [];
         const tx = {
           expense: {
-            create: async ({ data }: any) => {
-              if (shouldFailSecondInsert && txStaging.length === 1) {
-                throw new Error('Simulated DB constraint failure');
+            createMany: async ({ data }: any) => {
+              createManyCalls++;
+              if (shouldFailBatchInsert) {
+                throw new Error('Prisma internal timeout 5000 ms details');
               }
-              const row = {
-                id: `exp-${txStaging.length + 1}`,
-                ...data,
-                user: { id: 'user-a', name: 'Muriel' },
-                paidBy: { id: data.paidByUserId, name: 'Muriel' },
-                createdAt: new Date(),
-                updatedAt: new Date(),
-              };
-              txStaging.push(row);
-              return row;
+              for (const row of data) {
+                txStaging.push({
+                  id: `exp-${txStaging.length + 1}`,
+                  ...row,
+                });
+              }
+              return { count: data.length };
             },
           },
         };
@@ -433,69 +435,80 @@ describe('ExpensesService — Privacy Isolation & Transactional Import Commit', 
       ForbiddenException,
     );
 
-    // 3. Rollback atômico em falha parcial
-    shouldFailSecondInsert = true;
-    await assert.rejects(() =>
-      svc.commitImportedExpenses('user-a', {
-        source: 'csv_import',
-        items: [
-          {
-            description: 'Item 1',
-            amount: 25,
-            type: TransactionType.EXPENSE,
-            category: ExpenseCategory.FOOD_MARKET,
-            scope: RecordScope.SHARED,
-            date: '2026-12-09T12:00:00.000Z',
-          },
-          {
-            description: 'Item 2',
-            amount: 50,
-            type: TransactionType.EXPENSE,
-            category: ExpenseCategory.FOOD_MARKET,
-            scope: RecordScope.SHARED,
-            date: '2026-12-09T12:00:00.000Z',
-          },
-        ],
-      }),
+    // 3. Rollback atômico + erro sanitizado (não vaza stack/timeout do Prisma)
+    shouldFailBatchInsert = true;
+    await assert.rejects(
+      () =>
+        svc.commitImportedExpenses('user-a', {
+          source: 'csv_import',
+          items: [
+            {
+              description: 'Item 1',
+              amount: 25,
+              type: TransactionType.EXPENSE,
+              category: ExpenseCategory.FOOD_MARKET,
+              scope: RecordScope.SHARED,
+              date: '2026-12-09T12:00:00.000Z',
+            },
+            {
+              description: 'Item 2',
+              amount: 50,
+              type: TransactionType.EXPENSE,
+              category: ExpenseCategory.FOOD_MARKET,
+              scope: RecordScope.SHARED,
+              date: '2026-12-09T12:00:00.000Z',
+            },
+          ],
+        }),
+      (err: any) => {
+        assert.ok(err instanceof InternalServerErrorException);
+        assert.ok(!err.message.includes('Prisma'));
+        return true;
+      },
     );
     assert.equal(persistedRows.length, 0);
 
-    // 4. Commit válido com 2 SHARED + 1 PRIVATE -> 1 única notificação resumida
-    shouldFailSecondInsert = false;
+    // 4. Commit em lote único (createMany) com 65 itens (2 SHARED + 63 PRIVATE) -> 1 chamada createMany + 1 notificação resumida
+    shouldFailBatchInsert = false;
+    createManyCalls = 0;
+    const bulkItems = [
+      {
+        description: 'Mercado 1',
+        amount: 100,
+        type: TransactionType.EXPENSE,
+        category: ExpenseCategory.FOOD_MARKET,
+        scope: RecordScope.SHARED,
+        date: '2026-12-09T12:00:00.000Z',
+      },
+      {
+        description: 'Mercado 2',
+        amount: 50,
+        type: TransactionType.EXPENSE,
+        category: ExpenseCategory.FOOD_MARKET,
+        scope: RecordScope.SHARED,
+        date: '2026-12-09T12:00:00.000Z',
+      },
+      ...Array.from({ length: 63 }, (_, idx) => ({
+        description: `Item Privado ${idx + 1}`,
+        amount: 15,
+        type: TransactionType.EXPENSE,
+        category: ExpenseCategory.RESTAURANT,
+        scope: RecordScope.PRIVATE,
+        date: '2026-12-09T12:00:00.000Z',
+      })),
+    ];
+
     const result = await svc.commitImportedExpenses('user-a', {
       source: 'google_sheets_import',
-      items: [
-        {
-          description: 'Mercado 1',
-          amount: 100,
-          type: TransactionType.EXPENSE,
-          category: ExpenseCategory.FOOD_MARKET,
-          scope: RecordScope.SHARED,
-          date: '2026-12-09T12:00:00.000Z',
-        },
-        {
-          description: 'Mercado 2',
-          amount: 50,
-          type: TransactionType.EXPENSE,
-          category: ExpenseCategory.FOOD_MARKET,
-          scope: RecordScope.SHARED,
-          date: '2026-12-09T12:00:00.000Z',
-        },
-        {
-          description: 'Café Pessoal',
-          amount: 15,
-          type: TransactionType.EXPENSE,
-          category: ExpenseCategory.RESTAURANT,
-          scope: RecordScope.PRIVATE,
-          date: '2026-12-09T12:00:00.000Z',
-        },
-      ],
+      items: bulkItems,
     });
 
-    assert.equal(result.createdCount, 3);
+    assert.equal(createManyCalls, 1);
+    assert.deepEqual(capturedTxOptions, { maxWait: 10000, timeout: 30000 });
+    assert.equal(result.createdCount, 65);
     assert.equal(result.sharedCount, 2);
-    assert.equal(result.privateCount, 1);
-    assert.equal(persistedRows.length, 3);
+    assert.equal(result.privateCount, 63);
+    assert.equal(persistedRows.length, 65);
     assert.equal(persistedRows[0].rawSource, 'google_sheets_import');
     assert.equal(notificationsSent.length, 1);
     assert.ok(notificationsSent[0].body.includes('2 lançamentos compartilhados'));

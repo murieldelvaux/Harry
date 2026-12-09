@@ -3,6 +3,8 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  InternalServerErrorException,
+  Logger,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
@@ -44,6 +46,8 @@ export function calculateInstallmentDate(baseDate: Date, installmentIndex: numbe
 
 @Injectable()
 export class ExpensesService {
+  private readonly logger = new Logger(ExpensesService.name);
+
   constructor(
     private prisma: PrismaService,
     private notificationsService: NotificationsService,
@@ -1411,54 +1415,61 @@ export class ExpensesService {
       };
     });
 
-    const createdRecords = await this.prisma.$transaction(async (tx) => {
-      const results = [];
-      for (const data of preparedItems) {
-        const created = await tx.expense.create({
-          data: {
-            description: data.description,
-            amount: data.amount,
-            type: data.type as any,
-            category: data.category as any,
-            scope: data.scope as any,
-            date: data.date,
-            rawSource: data.rawSource,
-            userId: data.userId,
-            paidByUserId: data.paidByUserId,
-            householdId: data.householdId,
-          },
-          include: {
-            user: { select: { id: true, name: true } },
-            paidBy: { select: { id: true, name: true } },
-          },
-        });
-        results.push(created);
+    try {
+      await this.prisma.$transaction(
+        async (tx) => {
+          await tx.expense.createMany({
+            data: preparedItems.map((data) => ({
+              description: data.description,
+              amount: data.amount,
+              type: data.type as any,
+              category: data.category as any,
+              scope: data.scope as any,
+              date: data.date,
+              rawSource: data.rawSource,
+              userId: data.userId,
+              paidByUserId: data.paidByUserId,
+              householdId: data.householdId,
+            })),
+          });
+        },
+        { maxWait: 10000, timeout: 30000 },
+      );
+    } catch (err: any) {
+      if (
+        err instanceof BadRequestException ||
+        err instanceof ForbiddenException ||
+        err instanceof NotFoundException
+      ) {
+        throw err;
       }
-      return results;
-    });
+      this.logger.error(`Erro ao persistir importação em lote para usuário ${userId}: ${err?.message}`);
+      throw new InternalServerErrorException(
+        'Não foi possível salvar os lançamentos importados. Tente novamente.',
+      );
+    }
 
     let sharedCount = 0;
     let privateCount = 0;
     let sharedTotalAmount = 0;
 
-    for (const rec of createdRecords) {
-      if (rec.scope === RecordScope.SHARED) {
+    for (const item of preparedItems) {
+      if (item.scope === RecordScope.SHARED) {
         sharedCount++;
-        sharedTotalAmount += Number(rec.amount);
+        sharedTotalAmount += Number(item.amount);
       } else {
         privateCount++;
       }
     }
 
-    if (createdRecords.length > 0) {
+    if (preparedItems.length > 0) {
       this.realtimeService.emit({
         type: 'EXPENSE_CREATED',
         userId,
         householdId: sharedCount > 0 ? user.householdId : null,
         data: {
           origin: dto.source,
-          createdCount: createdRecords.length,
-          latest: this.mapExpense(createdRecords[0]),
+          createdCount: preparedItems.length,
         },
       });
     }
@@ -1484,7 +1495,7 @@ export class ExpensesService {
     }
 
     return {
-      createdCount: createdRecords.length,
+      createdCount: preparedItems.length,
       sharedCount,
       privateCount,
       skippedCount: 0,

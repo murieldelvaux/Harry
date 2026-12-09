@@ -25,16 +25,22 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const exceptionResponse =
       exception instanceof HttpException ? exception.getResponse() : null;
 
-    let message = 'Internal server error';
-    if (typeof exceptionResponse === 'string') {
-      message = exceptionResponse;
-    } else if (typeof exceptionResponse === 'object' && exceptionResponse !== null) {
-      message = (exceptionResponse as any).message || JSON.stringify(exceptionResponse);
-    } else if (exception instanceof Error) {
-      message = exception.message;
+    let message = 'Erro interno do servidor.';
+    let code: string | undefined;
+    if (exception instanceof HttpException) {
+      if (typeof exceptionResponse === 'string') {
+        message = exceptionResponse;
+      } else if (typeof exceptionResponse === 'object' && exceptionResponse !== null) {
+        message = (exceptionResponse as any).message || 'Erro na requisição.';
+        if (typeof (exceptionResponse as any).code === 'string') {
+          code = (exceptionResponse as any).code;
+        }
+      }
     }
 
-    this.logger.error(`[${request.method}] ${request.url} - Error: ${message}`, (exception as any)?.stack);
+    const logMessage =
+      exception instanceof Error ? exception.message : String(message);
+    this.logger.error(`[${request.method}] ${request.url} - Error: ${logMessage}`, (exception as any)?.stack);
 
     const origin = request.headers.origin;
     if (origin && !response.getHeader('access-control-allow-origin')) {
@@ -44,6 +50,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     response.status(status).json({
       statusCode: status,
+      ...(code ? { code } : {}),
       timestamp: new Date().toISOString(),
       path: request.url,
       message,
