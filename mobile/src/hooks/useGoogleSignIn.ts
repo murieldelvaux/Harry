@@ -29,6 +29,7 @@ export function useGoogleSignIn() {
     extraParams: {
       access_type: 'offline',
       prompt: 'consent',
+      include_granted_scopes: 'true',
     },
     webClientId: WEB_ID || 'not-configured',
     iosClientId: IOS_ID || WEB_ID || 'not-configured',
@@ -40,6 +41,7 @@ export function useGoogleSignIn() {
       'https://www.googleapis.com/auth/calendar',
       'https://www.googleapis.com/auth/calendar.events',
       'https://www.googleapis.com/auth/calendar.readonly',
+      'https://www.googleapis.com/auth/spreadsheets',
     ],
   });
 
