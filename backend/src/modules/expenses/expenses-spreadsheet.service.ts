@@ -132,7 +132,86 @@ const COLUMN_SYNONYMS: Record<keyof ColumnMappingDto, string[]> = {
   category: ['categoria', 'category', 'grupo', 'tag'],
   scope: ['escopo', 'scope', 'visibilidade', 'divisao', 'compartilhamento'],
   paidBy: ['pagopor', 'pagador', 'paidby', 'responsavel', 'quem', 'autor'],
+  installment: ['parcela', 'parcelas', 'installment', 'installments'],
 };
+
+export interface ParsedInstallmentInfo {
+  installmentNumber: number;
+  totalInstallments: number;
+  remainingInstallments: number;
+  padWidth: number;
+  baseDescription: string;
+  matchedInDescription: boolean;
+}
+
+const DESC_INSTALLMENT_REGEX = /\(\s*(\d{1,2})\s*\/\s*(\d{1,2})\s*\)/;
+const CELL_INSTALLMENT_REGEX = /^(\d{1,2})\s*\/\s*(\d{1,2})$/;
+
+export function parseInstallmentInfo(
+  description: string,
+  rawInstallmentCell?: unknown,
+): ParsedInstallmentInfo | null {
+  const desc = (description || '').trim();
+  const descMatch = desc.match(DESC_INSTALLMENT_REGEX);
+
+  if (descMatch) {
+    const current = parseInt(descMatch[1], 10);
+    const total = parseInt(descMatch[2], 10);
+    if (total >= 2 && total <= 120 && current >= 1 && current <= total) {
+      const padWidth = Math.max(descMatch[1].length, descMatch[2].length);
+      const baseDescription = desc
+        .replace(DESC_INSTALLMENT_REGEX, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return {
+        installmentNumber: current,
+        totalInstallments: total,
+        remainingInstallments: total - current,
+        padWidth,
+        baseDescription: baseDescription || desc,
+        matchedInDescription: true,
+      };
+    }
+  }
+
+  const cellStr = String(rawInstallmentCell ?? '').trim();
+  if (cellStr) {
+    const cellMatch = cellStr.match(CELL_INSTALLMENT_REGEX);
+    if (cellMatch) {
+      const current = parseInt(cellMatch[1], 10);
+      const total = parseInt(cellMatch[2], 10);
+      if (total >= 2 && total <= 120 && current >= 1 && current <= total) {
+        const padWidth = Math.max(cellMatch[1].length, cellMatch[2].length);
+        return {
+          installmentNumber: current,
+          totalInstallments: total,
+          remainingInstallments: total - current,
+          padWidth,
+          baseDescription: desc,
+          matchedInDescription: false,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+export function formatInstallmentDescription(
+  description: string,
+  targetNumber: number,
+  totalInstallments: number,
+  padWidth = 2,
+): string {
+  const numStr = String(targetNumber).padStart(padWidth, '0');
+  const totalStr = String(totalInstallments).padStart(padWidth, '0');
+  const marker = `(${numStr}/${totalStr})`;
+
+  if (DESC_INSTALLMENT_REGEX.test(description)) {
+    return description.replace(DESC_INSTALLMENT_REGEX, marker).slice(0, 200);
+  }
+  return `${description.trim()} ${marker}`.slice(0, 200);
+}
 
 @Injectable()
 export class ExpensesSpreadsheetService {
@@ -184,6 +263,11 @@ export class ExpensesSpreadsheetService {
   buildDuplicateSignature(isoDate: string, amount: number, description: string): string {
     const day = isoDate.slice(0, 10);
     const val = Number(amount).toFixed(2);
+    const inst = parseInstallmentInfo(description);
+    if (inst) {
+      const baseNorm = this.normalizeText(inst.baseDescription);
+      return `${day}|${val}|${baseNorm}|${inst.installmentNumber}/${inst.totalInstallments}`;
+    }
     const normDesc = this.normalizeText(description.replace(/\s*\(\d+\/\d+\)$/, ''));
     return `${day}|${val}|${normDesc}`;
   }
@@ -664,6 +748,7 @@ export class ExpensesSpreadsheetService {
     let duplicateCount = 0;
     let totalExpenseAmount = 0;
     let totalIncomeAmount = 0;
+    let projectedInstallmentsCount = 0;
 
     for (let i = 1; i < cleanRows.length; i++) {
       const rawRow = cleanRows[i];
@@ -678,6 +763,7 @@ export class ExpensesSpreadsheetService {
       const rawCategory = getCell(rawRow, detectedMapping.category);
       const rawScope = getCell(rawRow, detectedMapping.scope);
       const rawPaidBy = getCell(rawRow, detectedMapping.paidBy);
+      const rawInstallment = getCell(rawRow, detectedMapping.installment);
 
       const parsedDate = this.parseDateValue(rawDate);
       if (!parsedDate) {
@@ -699,6 +785,11 @@ export class ExpensesSpreadsheetService {
       const parsedType = this.parseTransactionType(rawType, parsedAmount);
       const category = this.parseCategory(rawCategory, parsedType);
       const scope = this.parseScope(rawScope, effectiveDefaultScope, params.hasHousehold, warnings);
+
+      const installmentInfo =
+        parsedType === TransactionType.EXPENSE
+          ? parseInstallmentInfo(description, rawInstallment)
+          : null;
 
       const { paidByUserId, paidByName } = this.resolvePaidBy(
         rawPaidBy,
@@ -737,6 +828,12 @@ export class ExpensesSpreadsheetService {
         else totalExpenseAmount += absAmount;
       }
 
+      const projectedFutureInstallments =
+        errors.length === 0 && !isDuplicate && installmentInfo
+          ? installmentInfo.remainingInstallments
+          : 0;
+      projectedInstallmentsCount += projectedFutureInstallments;
+
       rows.push({
         rowNumber,
         date: parsedDate,
@@ -747,6 +844,9 @@ export class ExpensesSpreadsheetService {
         scope,
         paidByUserId,
         paidByName,
+        installmentNumber: installmentInfo?.installmentNumber ?? null,
+        totalInstallments: installmentInfo?.totalInstallments ?? null,
+        projectedFutureInstallments,
         status,
         errors,
         warnings,
@@ -773,6 +873,7 @@ export class ExpensesSpreadsheetService {
         duplicateCount,
         totalExpenseAmount: Number(totalExpenseAmount.toFixed(2)),
         totalIncomeAmount: Number(totalIncomeAmount.toFixed(2)),
+        projectedInstallmentsCount,
       },
     };
   }

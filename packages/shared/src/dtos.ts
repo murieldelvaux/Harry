@@ -693,6 +693,7 @@ export const ColumnMappingDtoSchema = z
     category: z.string().optional(),
     scope: z.string().optional(),
     paidBy: z.string().optional(),
+    installment: z.string().optional(),
   })
   .strict();
 export type ColumnMappingDto = z.infer<typeof ColumnMappingDtoSchema>;
@@ -717,6 +718,9 @@ export interface ImportPreviewRowDto {
   scope: RecordScope;
   paidByUserId?: string | null;
   paidByName?: string | null;
+  installmentNumber?: number | null;
+  totalInstallments?: number | null;
+  projectedFutureInstallments?: number;
   status: 'VALID' | 'WARNING' | 'ERROR';
   errors: string[];
   warnings: string[];
@@ -742,6 +746,7 @@ export interface ImportExpensesPreviewResponseDto {
     duplicateCount: number;
     totalExpenseAmount: number;
     totalIncomeAmount: number;
+    projectedInstallmentsCount?: number;
   };
 }
 
@@ -754,6 +759,8 @@ export const CommitImportExpenseItemDtoSchema = z
     scope: z.nativeEnum(RecordScope).default(RecordScope.PRIVATE),
     date: z.string().min(8, 'Data inválida').max(40),
     paidByUserId: z.string().uuid().optional().nullable(),
+    installmentNumber: z.number().int().min(1).max(120).optional().nullable(),
+    totalInstallments: z.number().int().min(2).max(120).optional().nullable(),
   })
   .strict();
 export type CommitImportExpenseItemDto = z.infer<typeof CommitImportExpenseItemDtoSchema>;
@@ -761,14 +768,16 @@ export type CommitImportExpenseItemDto = z.infer<typeof CommitImportExpenseItemD
 export const CommitExpensesImportDtoSchema = z
   .object({
     source: z.enum(['excel_import', 'csv_import', 'google_sheets_import']),
+    propagateInstallments: z.boolean().optional().default(true),
     items: z.array(CommitImportExpenseItemDtoSchema).min(1, 'Selecione ao menos 1 lançamento').max(1000),
   })
   .strict();
-export type CommitExpensesImportDto = z.infer<typeof CommitExpensesImportDtoSchema>;
+export type CommitExpensesImportDto = z.input<typeof CommitExpensesImportDtoSchema>;
 
 export interface CommitExpensesImportResponseDto {
   createdCount: number;
   sharedCount: number;
   privateCount: number;
   skippedCount: number;
+  projectedInstallmentsCount?: number;
 }

@@ -38,6 +38,7 @@ const MAPPING_FIELD_LABELS: Array<{ key: keyof ColumnMappingDto; label: string }
   { key: 'category', label: 'Categoria' },
   { key: 'scope', label: 'Escopo' },
   { key: 'paidBy', label: 'Pago por' },
+  { key: 'installment', label: 'Parcela' },
 ];
 
 export function ExpenseImportModal({
@@ -70,6 +71,7 @@ export function ExpenseImportModal({
   const [selectedRows, setSelectedRows] = useState<Record<number, boolean>>({});
   const [showMappingEditor, setShowMappingEditor] = useState(false);
   const [customMapping, setCustomMapping] = useState<ColumnMappingDto>({});
+  const [propagateInstallments, setPropagateInstallments] = useState(true);
   const [commitResult, setCommitResult] = useState<CommitExpensesImportResponseDto | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [needsGoogleReauth, setNeedsGoogleReauth] = useState(false);
@@ -94,6 +96,7 @@ export function ExpenseImportModal({
     setSelectedRows({});
     setShowMappingEditor(false);
     setCustomMapping({});
+    setPropagateInstallments(true);
     setCommitResult(null);
     setErrorMsg(null);
     setNeedsGoogleReauth(false);
@@ -259,12 +262,24 @@ export function ExpenseImportModal({
       r.description,
   );
 
+  const projectedInstallmentsTotal = propagateInstallments
+    ? selectedValidRows.reduce(
+        (sum, r) =>
+          sum +
+          (r.totalInstallments && r.installmentNumber && r.installmentNumber < r.totalInstallments
+            ? r.totalInstallments - r.installmentNumber
+            : 0),
+        0,
+      )
+    : 0;
+
   const handleCommit = async () => {
     if (!preview || selectedValidRows.length === 0 || isBusy) return;
     setErrorMsg(null);
     try {
       const res = await commitImport({
         source: preview.source,
+        propagateInstallments,
         items: selectedValidRows.map((r) => ({
           description: r.description,
           amount: Number(r.amount),
@@ -273,6 +288,12 @@ export function ExpenseImportModal({
           scope: r.scope,
           date: r.date!,
           paidByUserId: r.paidByUserId || null,
+          ...(r.installmentNumber && r.totalInstallments && r.totalInstallments >= 2
+            ? {
+                installmentNumber: r.installmentNumber,
+                totalInstallments: r.totalInstallments,
+              }
+            : {}),
         })),
       });
       setCommitResult(res);
@@ -638,6 +659,42 @@ export function ExpenseImportModal({
                   </View>
                 )}
 
+                {/* Toggle Propagação Automática de Parcelas */}
+                {selectedValidRows.some(
+                  (r) => r.totalInstallments && r.installmentNumber && r.installmentNumber < r.totalInstallments,
+                ) && (
+                  <TouchableOpacity
+                    testID="toggle-propagate-installments"
+                    activeOpacity={0.8}
+                    onPress={() => setPropagateInstallments((v) => !v)}
+                    style={[
+                      styles.mappingToggle,
+                      {
+                        backgroundColor: propagateInstallments
+                          ? isDark
+                            ? 'rgba(59,130,246,0.14)'
+                            : '#EFF6FF'
+                          : theme.surfaceSubtle,
+                        borderColor: propagateInstallments ? theme.primary : theme.border,
+                      },
+                    ]}
+                  >
+                    <View style={{ flex: 1, marginRight: 8 }}>
+                      <Text style={{ fontSize: 12.5, fontWeight: '700', color: theme.textPrimary }}>
+                        💳 Propagar parcelas futuras automaticamente
+                      </Text>
+                      <Text style={{ fontSize: 11, color: theme.textSecondary, marginTop: 2 }}>
+                        {propagateInstallments
+                          ? `Lança automaticamente +${projectedInstallmentsTotal} parcela(s) restante(s) nos próximos meses`
+                          : 'Importa apenas a parcela presente na planilha'}
+                      </Text>
+                    </View>
+                    <Text style={{ fontSize: 16 }}>
+                      {propagateInstallments ? '☑️' : '⬜'}
+                    </Text>
+                  </TouchableOpacity>
+                )}
+
                 {/* Lista de Linhas */}
                 <View style={{ gap: 8 }}>
                   {preview.rows.map((row) => {
@@ -704,6 +761,22 @@ export function ExpenseImportModal({
                           </Text>
                         </View>
 
+                        {row.installmentNumber && row.totalInstallments && (
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              color: isDark ? '#60A5FA' : '#2563EB',
+                              fontWeight: '700',
+                              marginTop: 4,
+                            }}
+                          >
+                            {row.installmentNumber < row.totalInstallments
+                              ? propagateInstallments
+                                ? `💳 Parcela ${row.installmentNumber}/${row.totalInstallments} • Propagará +${row.totalInstallments - row.installmentNumber} parcela(s) nos próximos meses`
+                                : `💳 Parcela ${row.installmentNumber}/${row.totalInstallments} (sem propagação)`
+                              : `💳 Última parcela (${row.installmentNumber}/${row.totalInstallments})`}
+                          </Text>
+                        )}
                         {row.isDuplicate && (
                           <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '700', marginTop: 4 }}>
                             ⚠ Possível duplicata detectada (desmarcada por padrão)
@@ -732,7 +805,9 @@ export function ExpenseImportModal({
                     title={
                       isCommittingImport
                         ? 'Importando...'
-                        : `Importar ${selectedValidRows.length} lançamento(s)`
+                        : projectedInstallmentsTotal > 0
+                          ? `Importar ${selectedValidRows.length} lançamento(s) (+${projectedInstallmentsTotal} parcelas)`
+                          : `Importar ${selectedValidRows.length} lançamento(s)`
                     }
                     onPress={handleCommit}
                     isLoading={isCommittingImport}
@@ -764,6 +839,11 @@ export function ExpenseImportModal({
                 <Text style={{ fontSize: 13, color: theme.textPrimary }}>
                   • Privados: {commitResult.privateCount}
                 </Text>
+                {!!commitResult.projectedInstallmentsCount && commitResult.projectedInstallmentsCount > 0 && (
+                  <Text style={{ fontSize: 13, color: theme.textPrimary }}>
+                    • Parcelas futuras projetadas: {commitResult.projectedInstallmentsCount}
+                  </Text>
+                )}
                 <View style={{ marginTop: 8 }}>
                   <Button
                     testID="finish-import-btn"

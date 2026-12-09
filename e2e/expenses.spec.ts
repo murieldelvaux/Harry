@@ -249,14 +249,22 @@ test.describe('Financeiro & Lançamentos (Expenses)', () => {
 
     await expect(page.getByText('Revisar Lançamentos').first()).toBeVisible();
     await expect(page.getByText('Padaria Importada').first()).toBeVisible();
+    await expect(page.getByText('Lojas Edmil (09/10)').first()).toBeVisible();
+    await expect(page.getByText(/Parcela 9\/10 • Propagará \+1 parcela/i).first()).toBeVisible();
     await expect(page.getByText(/Possível duplicata detectada/i).first()).toBeVisible();
-    await expect(page.getByText(/Válidos: 1/i).first()).toBeVisible();
+    await expect(page.getByText(/Válidos: 2/i).first()).toBeVisible();
 
     await page.getByTestId('confirm-import-btn').click();
     await expect(page.getByTestId('import-result-card')).toBeVisible();
+    await expect(page.getByText(/Parcelas futuras projetadas: 1/i).first()).toBeVisible();
     await page.getByTestId('finish-import-btn').click();
 
     await expect(page.getByText('Padaria Importada').first()).toBeVisible();
+    await expect(page.getByText('Lojas Edmil (09/10)').first()).toBeVisible();
+
+    // Avança para o mês seguinte e confirma que a parcela 10/10 foi propagada
+    await page.getByTestId('next-month-btn').click();
+    await expect(page.getByText('Lojas Edmil (10/10)').first()).toBeVisible();
   });
 
   test('deve importar gastos a partir de link do Google Planilhas com pré-visualização', async ({ page }) => {

@@ -124,6 +124,12 @@ O sistema SHALL persistir em lote os lançamentos aprovados pelo usuário em uma
 - **WHEN** ocorre erro de validação ou falha de persistência em qualquer item durante o commit
 - **THEN** a transação SHALL sofrer rollback completo, mantendo o banco exatamente no estado anterior ao commit
 
+#### Scenario: Propagação automática de parcelas futuras ao importar lançamentos parcelados
+
+- **WHEN** o usuário importa uma despesa com indicação de parcela na descrição ou na coluna `Parcela` (ex.: `Lojas Edmil (09/10)` ou `PIX Robson (01/03) - Principal + Juros`) com a propagação automática habilitada
+- **THEN** o sistema SHALL detectar `installmentNumber` e `totalInstallments` na pré-visualização e exibir quantas parcelas futuras serão projetadas
+- **AND** no commit SHALL gravar a parcela da planilha e projetar as parcelas restantes nos meses seguintes (`10/10`, `02/03`, `03/03`) com o mesmo valor da parcela, mesmo `installmentGroupId` e sem duplicar parcelas que já existam no próprio lote ou no banco de dados
+
 ---
 
 ### Requirement: Interface Web e Mobile Responsiva para Exportação e Importação

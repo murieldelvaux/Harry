@@ -11,6 +11,10 @@ import { PrismaService } from '../../database/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { RealtimeService } from '../../common/realtime/realtime.service';
 import {
+  formatInstallmentDescription,
+  parseInstallmentInfo,
+} from './expenses-spreadsheet.service';
+import {
   CreateExpenseDto,
   UpdateExpenseDto,
   RecordScope,
@@ -1382,6 +1386,29 @@ export class ExpensesService {
     const allowedMemberIds = new Set(householdMembers.map((m) => m.id));
     allowedMemberIds.add(userId);
 
+    const shouldPropagate = dto.propagateInstallments !== false;
+    const groupIdsByPurchase = new Map<string, string>();
+    const normalizeGroupKey = (desc: string) =>
+      desc
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, ' ')
+        .trim();
+
+    const buildInstallmentSig = (isoDate: string, amount: number, desc: string) => {
+      const day = isoDate.slice(0, 10);
+      const val = Number(amount).toFixed(2);
+      const parsedInst = parseInstallmentInfo(desc);
+      if (parsedInst) {
+        return `${day}|${val}|${normalizeGroupKey(parsedInst.baseDescription)}|${parsedInst.installmentNumber}/${parsedInst.totalInstallments}`;
+      }
+      return `${day}|${val}|${normalizeGroupKey(desc)}`;
+    };
+
+    const batchPurchaseInstallments = new Set<string>();
+    const batchSigs = new Set<string>();
+
     const preparedItems = dto.items.map((item) => {
       const parsedDate = new Date(item.date);
       if (isNaN(parsedDate.getTime())) {
@@ -1401,9 +1428,36 @@ export class ExpensesService {
         effectivePaidBy = item.paidByUserId;
       }
 
+      const cleanDesc = item.description.trim();
+      const amount = Number(item.amount.toFixed(2));
+      const parsedInst =
+        item.type === TransactionType.EXPENSE ? parseInstallmentInfo(cleanDesc) : null;
+      const installmentNumber =
+        item.type === TransactionType.EXPENSE
+          ? (item.installmentNumber ?? parsedInst?.installmentNumber ?? null)
+          : null;
+      const totalInstallments =
+        item.type === TransactionType.EXPENSE
+          ? (item.totalInstallments ?? parsedInst?.totalInstallments ?? null)
+          : null;
+
+      let installmentGroupId: string | null = null;
+      let purchaseKey: string | null = null;
+      const baseDesc = parsedInst?.baseDescription || cleanDesc;
+      const padWidth = parsedInst?.padWidth ?? 2;
+
+      if (installmentNumber && totalInstallments && totalInstallments >= 2) {
+        purchaseKey = `${effectiveScope}|${effectivePaidBy}|${normalizeGroupKey(baseDesc)}|${totalInstallments}`;
+        installmentGroupId = groupIdsByPurchase.get(purchaseKey) || randomUUID();
+        groupIdsByPurchase.set(purchaseKey, installmentGroupId);
+        batchPurchaseInstallments.add(`${purchaseKey}|${installmentNumber}`);
+      }
+
+      batchSigs.add(buildInstallmentSig(parsedDate.toISOString(), amount, cleanDesc));
+
       return {
-        description: item.description.trim(),
-        amount: Number(item.amount.toFixed(2)),
+        description: cleanDesc,
+        amount,
         type: item.type,
         category: item.category,
         scope: effectiveScope,
@@ -1412,14 +1466,137 @@ export class ExpensesService {
         userId,
         paidByUserId: effectivePaidBy,
         householdId: effectiveScope === RecordScope.SHARED ? user.householdId : null,
+        installmentGroupId,
+        installmentNumber,
+        totalInstallments,
+        padWidth,
+        purchaseKey,
       };
     });
+
+    interface CommitExpenseInsertRow {
+      description: string;
+      amount: number;
+      type: TransactionType;
+      category: ExpenseCategory;
+      scope: RecordScope;
+      date: Date;
+      rawSource: string;
+      userId: string;
+      paidByUserId: string;
+      householdId: string | null;
+      installmentGroupId: string | null;
+      installmentNumber: number | null;
+      totalInstallments: number | null;
+    }
+
+    const originalRecords: CommitExpenseInsertRow[] = preparedItems.map((p) => ({
+      description: p.description,
+      amount: p.amount,
+      type: p.type,
+      category: p.category,
+      scope: p.scope,
+      date: p.date,
+      rawSource: p.rawSource,
+      userId: p.userId,
+      paidByUserId: p.paidByUserId,
+      householdId: p.householdId,
+      installmentGroupId: p.installmentGroupId,
+      installmentNumber: p.installmentNumber,
+      totalInstallments: p.totalInstallments,
+    }));
+
+    const futureCandidates: CommitExpenseInsertRow[] = [];
+    if (shouldPropagate) {
+      const seenFutureKeys = new Set<string>();
+      for (const p of preparedItems) {
+        if (
+          p.type !== TransactionType.EXPENSE ||
+          !p.installmentNumber ||
+          !p.totalInstallments ||
+          p.installmentNumber >= p.totalInstallments ||
+          !p.purchaseKey
+        ) {
+          continue;
+        }
+
+        for (let nextNum = p.installmentNumber + 1; nextNum <= p.totalInstallments; nextNum++) {
+          const batchKey = `${p.purchaseKey}|${nextNum}`;
+          if (batchPurchaseInstallments.has(batchKey) || seenFutureKeys.has(batchKey)) {
+            continue;
+          }
+
+          const nextDate = calculateInstallmentDate(p.date, nextNum - p.installmentNumber);
+          const nextDesc = formatInstallmentDescription(
+            p.description,
+            nextNum,
+            p.totalInstallments,
+            p.padWidth,
+          );
+          const nextSig = buildInstallmentSig(nextDate.toISOString(), p.amount, nextDesc);
+          if (batchSigs.has(nextSig)) {
+            continue;
+          }
+
+          seenFutureKeys.add(batchKey);
+          futureCandidates.push({
+            description: nextDesc,
+            amount: p.amount,
+            type: p.type,
+            category: p.category,
+            scope: p.scope,
+            date: nextDate,
+            rawSource: p.rawSource,
+            userId: p.userId,
+            paidByUserId: p.paidByUserId,
+            householdId: p.householdId,
+            installmentGroupId: p.installmentGroupId,
+            installmentNumber: nextNum,
+            totalInstallments: p.totalInstallments,
+          });
+        }
+      }
+    }
+
+    let projectedFutures: CommitExpenseInsertRow[] = futureCandidates;
+    if (futureCandidates.length > 0 && typeof this.prisma.expense?.findMany === 'function') {
+      const timestamps = futureCandidates.map((c) => c.date.getTime());
+      const minDate = new Date(Math.min(...timestamps) - 86400000);
+      const maxDate = new Date(Math.max(...timestamps) + 86400000);
+      const existingScopeWhere = user.householdId
+        ? {
+            OR: [
+              { userId, scope: RecordScope.PRIVATE },
+              { householdId: user.householdId, scope: RecordScope.SHARED },
+            ],
+          }
+        : { userId, scope: RecordScope.PRIVATE };
+
+      const existingFuture = await this.prisma.expense.findMany({
+        where: {
+          ...existingScopeWhere,
+          date: { gte: minDate, lte: maxDate },
+        },
+        select: { date: true, amount: true, description: true },
+      });
+
+      const existingSigSet = new Set(
+        existingFuture.map((row) =>
+          buildInstallmentSig(row.date.toISOString(), Number(row.amount), row.description),
+        ),
+      );
+      projectedFutures = futureCandidates.filter(
+        (cand) => !existingSigSet.has(buildInstallmentSig(cand.date.toISOString(), cand.amount, cand.description)),
+      );
+    }
+
+    const recordsToInsert = [...originalRecords, ...projectedFutures];
 
     try {
       await this.prisma.$transaction(
         async (tx) => {
           await tx.expense.createMany({
-            data: preparedItems.map((data) => ({
+            data: recordsToInsert.map((data) => ({
               description: data.description,
               amount: data.amount,
               type: data.type as any,
@@ -1430,6 +1607,9 @@ export class ExpensesService {
               userId: data.userId,
               paidByUserId: data.paidByUserId,
               householdId: data.householdId,
+              installmentGroupId: data.installmentGroupId,
+              installmentNumber: data.installmentNumber,
+              totalInstallments: data.totalInstallments,
             })),
           });
         },
@@ -1453,7 +1633,7 @@ export class ExpensesService {
     let privateCount = 0;
     let sharedTotalAmount = 0;
 
-    for (const item of preparedItems) {
+    for (const item of recordsToInsert) {
       if (item.scope === RecordScope.SHARED) {
         sharedCount++;
         sharedTotalAmount += Number(item.amount);
@@ -1462,14 +1642,14 @@ export class ExpensesService {
       }
     }
 
-    if (preparedItems.length > 0) {
+    if (recordsToInsert.length > 0) {
       this.realtimeService.emit({
         type: 'EXPENSE_CREATED',
         userId,
         householdId: sharedCount > 0 ? user.householdId : null,
         data: {
           origin: dto.source,
-          createdCount: preparedItems.length,
+          createdCount: recordsToInsert.length,
         },
       });
     }
@@ -1490,15 +1670,17 @@ export class ExpensesService {
           source: dto.source,
           sharedCount,
           sharedTotalAmount,
+          projectedInstallmentsCount: projectedFutures.length,
         },
       });
     }
 
     return {
-      createdCount: preparedItems.length,
+      createdCount: recordsToInsert.length,
       sharedCount,
       privateCount,
       skippedCount: 0,
+      projectedInstallmentsCount: projectedFutures.length,
     };
   }
 

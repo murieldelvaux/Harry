@@ -13,6 +13,8 @@ import {
   ExpensesSpreadsheetService,
   MAX_IMPORT_FILE_BYTES,
   MAX_IMPORT_ROWS,
+  parseInstallmentInfo,
+  formatInstallmentDescription,
 } from '../modules/expenses/expenses-spreadsheet.service';
 import { GoogleSheetsExpensesService } from '../modules/expenses/google-sheets-expenses.service';
 import { ExpensesService } from '../modules/expenses/expenses.service';
@@ -512,5 +514,149 @@ describe('ExpensesService — Privacy Isolation & Transactional Import Commit', 
     assert.equal(persistedRows[0].rawSource, 'google_sheets_import');
     assert.equal(notificationsSent.length, 1);
     assert.ok(notificationsSent[0].body.includes('2 lançamentos compartilhados'));
+  });
+
+  it('detects installment patterns like Lojas Edmil (09/10) and propagates future installments without duplicating existing ones', async () => {
+    const spreadsheetSvc = new ExpensesSpreadsheetService();
+
+    // 1. Parser & formatter helpers
+    const edmil = parseInstallmentInfo('Lojas Edmil (09/10)');
+    assert.ok(edmil);
+    assert.equal(edmil.installmentNumber, 9);
+    assert.equal(edmil.totalInstallments, 10);
+    assert.equal(edmil.remainingInstallments, 1);
+    assert.equal(formatInstallmentDescription('Lojas Edmil (09/10)', 10, 10, edmil.padWidth), 'Lojas Edmil (10/10)');
+
+    const robson = parseInstallmentInfo('PIX Robson (01/03) - Principal + Juros');
+    assert.ok(robson);
+    assert.equal(robson.installmentNumber, 1);
+    assert.equal(robson.totalInstallments, 3);
+    assert.equal(robson.remainingInstallments, 2);
+    assert.equal(
+      formatInstallmentDescription('PIX Robson (01/03) - Principal + Juros', 2, 3, robson.padWidth),
+      'PIX Robson (02/03) - Principal + Juros',
+    );
+
+    const preview = spreadsheetSvc.buildPreviewFromMatrix({
+      matrix: [
+        ['Data', 'Descrição', 'Valor', 'Tipo', 'Categoria', 'Escopo'],
+        ['15/12/2026', 'Lojas Edmil (09/10)', '120,00', 'Gasto', 'Outros', 'Privado'],
+        ['09/10/2026', 'PIX Douglas (02/02) - Principal + Juros', '194,36', 'Gasto', 'Contas', 'Privado'],
+        ['06/11/2026', 'PIX Robson (01/03) - Principal + Juros', '192,14', 'Gasto', 'Contas', 'Privado'],
+      ],
+      source: 'excel_import',
+      selectedSheet: 'Lançamentos',
+      availableSheets: ['Lançamentos'],
+      currentUserId: 'user-a',
+      hasHousehold: false,
+    });
+
+    assert.equal(preview.rows[0].installmentNumber, 9);
+    assert.equal(preview.rows[0].totalInstallments, 10);
+    assert.equal(preview.rows[0].projectedFutureInstallments, 1);
+    assert.equal(preview.rows[1].installmentNumber, 2);
+    assert.equal(preview.rows[1].totalInstallments, 2);
+    assert.equal(preview.rows[1].projectedFutureInstallments, 0);
+    assert.equal(preview.rows[2].projectedFutureInstallments, 2);
+    assert.equal(preview.summary.projectedInstallmentsCount, 3);
+
+    // 2. Commit com propagação automática e deduplicação contra DB existente
+    const inserted: any[] = [];
+    const prisma: any = {
+      user: {
+        findUnique: async () => ({ id: 'user-a', name: 'Muriel', householdId: null }),
+        findMany: async () => [{ id: 'user-a' }],
+      },
+      expense: {
+        // Simula que PIX Robson (03/03) já existe no banco em 06/01/2027
+        findMany: async () => [
+          {
+            date: new Date('2027-01-06T12:00:00.000Z'),
+            amount: 192.14,
+            description: 'PIX Robson (03/03) - Principal + Juros',
+          },
+        ],
+      },
+      $transaction: async (cb: any) => {
+        const tx = {
+          expense: {
+            createMany: async ({ data }: any) => {
+              inserted.push(...data);
+              return { count: data.length };
+            },
+          },
+        };
+        return cb(tx);
+      },
+    };
+
+    const svc = new ExpensesService(
+      prisma,
+      { notifyHouseholdPartners: async () => [] } as any,
+      { emit: () => {} } as any,
+    );
+
+    const res = await svc.commitImportedExpenses('user-a', {
+      source: 'excel_import',
+      propagateInstallments: true,
+      items: [
+        {
+          description: 'Lojas Edmil (09/10)',
+          amount: 120,
+          type: TransactionType.EXPENSE,
+          category: ExpenseCategory.OTHER,
+          scope: RecordScope.PRIVATE,
+          date: '2026-12-15T12:00:00.000Z',
+        },
+        {
+          description: 'PIX Douglas (02/02) - Principal + Juros',
+          amount: 194.36,
+          type: TransactionType.EXPENSE,
+          category: ExpenseCategory.UTILITIES,
+          scope: RecordScope.PRIVATE,
+          date: '2026-10-09T12:00:00.000Z',
+        },
+        {
+          description: 'PIX Robson (01/03) - Principal + Juros',
+          amount: 192.14,
+          type: TransactionType.EXPENSE,
+          category: ExpenseCategory.UTILITIES,
+          scope: RecordScope.PRIVATE,
+          date: '2026-11-06T12:00:00.000Z',
+        },
+      ],
+    });
+
+    // 3 originais + 1 (Lojas Edmil 10/10) + 1 (PIX Robson 02/03; 03/03 pulada por já existir no banco) = 5
+    assert.equal(res.createdCount, 5);
+    assert.equal(res.projectedInstallmentsCount, 2);
+
+    const edmilRows = inserted.filter((r) => r.description.startsWith('Lojas Edmil'));
+    assert.equal(edmilRows.length, 2);
+    assert.equal(edmilRows[0].description, 'Lojas Edmil (09/10)');
+    assert.equal(edmilRows[1].description, 'Lojas Edmil (10/10)');
+    assert.equal(edmilRows[1].date.toISOString(), '2027-01-15T12:00:00.000Z');
+    assert.equal(edmilRows[0].installmentGroupId, edmilRows[1].installmentGroupId);
+    assert.equal(edmilRows[1].installmentNumber, 10);
+    assert.equal(edmilRows[1].totalInstallments, 10);
+
+    // 3. Sem propagação quando propagateInstallments=false
+    inserted.length = 0;
+    const resNoProp = await svc.commitImportedExpenses('user-a', {
+      source: 'excel_import',
+      propagateInstallments: false,
+      items: [
+        {
+          description: 'Lojas Edmil (09/10)',
+          amount: 120,
+          type: TransactionType.EXPENSE,
+          category: ExpenseCategory.OTHER,
+          scope: RecordScope.PRIVATE,
+          date: '2026-12-15T12:00:00.000Z',
+        },
+      ],
+    });
+    assert.equal(resNoProp.createdCount, 1);
+    assert.equal(resNoProp.projectedInstallmentsCount, 0);
   });
 });

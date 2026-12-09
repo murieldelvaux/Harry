@@ -565,6 +565,9 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
               scope: RecordScope.SHARED,
               paidByUserId: currentUser?.id,
               paidByName: currentUser?.name,
+              installmentNumber: null,
+              totalInstallments: null,
+              projectedFutureInstallments: 0,
               status: 'VALID',
               errors: [],
               warnings: [],
@@ -573,6 +576,25 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
             },
             {
               rowNumber: 3,
+              date: todayIso,
+              description: 'Lojas Edmil (09/10)',
+              amount: 120.0,
+              type: TransactionType.EXPENSE,
+              category: 'OTHER',
+              scope: RecordScope.PRIVATE,
+              paidByUserId: currentUser?.id,
+              paidByName: currentUser?.name,
+              installmentNumber: 9,
+              totalInstallments: 10,
+              projectedFutureInstallments: 1,
+              status: 'VALID',
+              errors: [],
+              warnings: [],
+              isDuplicate: false,
+              duplicateOfExpenseId: null,
+            },
+            {
+              rowNumber: 4,
               date: todayIso,
               description: 'Supermercado Mensal',
               amount: 450.0,
@@ -588,7 +610,7 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
               duplicateOfExpenseId: 'exp-1',
             },
             {
-              rowNumber: 4,
+              rowNumber: 5,
               date: null,
               description: 'Linha Inválida',
               amount: 0,
@@ -603,13 +625,14 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
             },
           ],
           summary: {
-            totalRows: 3,
-            validCount: 1,
+            totalRows: 4,
+            validCount: 2,
             warningCount: 1,
             errorCount: 1,
             duplicateCount: 1,
-            totalExpenseAmount: 484.5,
+            totalExpenseAmount: 604.5,
             totalIncomeAmount: 0,
+            projectedInstallmentsCount: 1,
           },
         },
       });
@@ -668,29 +691,67 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
     if (pathname === '/expenses/import/commit' && method === 'POST') {
       const body = route.request().postDataJSON();
       const items = Array.isArray(body?.items) ? body.items : [];
+      const propagate = body?.propagateInstallments !== false;
       let sharedCount = 0;
       let privateCount = 0;
+      let projectedInstallmentsCount = 0;
 
       for (const item of items) {
-        if (item.scope === RecordScope.SHARED) sharedCount++;
-        else privateCount++;
+        const pushRow = (rowItem: any) => {
+          if (rowItem.scope === RecordScope.SHARED) sharedCount++;
+          else privateCount++;
+          expenses.unshift({
+            id: `exp-imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            ...rowItem,
+            rawSource: body.source,
+            userId: currentUser?.id,
+            householdId: rowItem.scope === RecordScope.SHARED ? currentUser?.householdId : null,
+          });
+        };
 
-        expenses.unshift({
-          id: `exp-imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        const groupId =
+          item.totalInstallments && item.totalInstallments >= 2
+            ? `grp-imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+            : null;
+
+        pushRow({
           ...item,
-          rawSource: body.source,
-          userId: currentUser?.id,
-          householdId: item.scope === RecordScope.SHARED ? currentUser?.householdId : null,
+          ...(groupId ? { installmentGroupId: groupId } : {}),
         });
+
+        if (
+          propagate &&
+          item.installmentNumber &&
+          item.totalInstallments &&
+          item.installmentNumber < item.totalInstallments
+        ) {
+          const baseDate = new Date(item.date);
+          for (let nextNum = item.installmentNumber + 1; nextNum <= item.totalInstallments; nextNum++) {
+            const nextDate = calculateInstallmentDate(baseDate, nextNum - item.installmentNumber);
+            const pad = Math.max(String(item.installmentNumber).length, String(item.totalInstallments).length, 2);
+            const nextMarker = `(${String(nextNum).padStart(pad, '0')}/${String(item.totalInstallments).padStart(pad, '0')})`;
+            const nextDesc = item.description.replace(/\(\s*\d{1,2}\s*\/\s*\d{1,2}\s*\)/, nextMarker);
+            pushRow({
+              ...item,
+              description: nextDesc,
+              date: nextDate.toISOString(),
+              installmentGroupId: groupId,
+              installmentNumber: nextNum,
+              totalInstallments: item.totalInstallments,
+            });
+            projectedInstallmentsCount++;
+          }
+        }
       }
 
       return route.fulfill({
         status: 201,
         json: {
-          createdCount: items.length,
+          createdCount: sharedCount + privateCount,
           sharedCount,
           privateCount,
           skippedCount: 0,
+          projectedInstallmentsCount,
         },
       });
     }
