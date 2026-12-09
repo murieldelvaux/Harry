@@ -7,10 +7,40 @@ function calculateInstallmentDate(baseDate: Date, installmentIndex: number): Dat
   const baseDay = baseDate.getUTCDate();
   const totalMonths = baseMonth + installmentIndex;
   const targetYear = baseYear + Math.floor(totalMonths / 12);
-  const targetMonth = totalMonths % 12;
+  const targetMonth = ((totalMonths % 12) + 12) % 12;
   const daysInTargetMonth = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
   const targetDay = Math.min(baseDay, daysInTargetMonth);
   return new Date(Date.UTC(targetYear, targetMonth, targetDay, 12, 0, 0, 0));
+}
+
+function formatYearMonth(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+function resolveMockBillingDate(
+  purchaseDate: Date,
+  billingMonth?: string | null,
+): { date: Date; billingMonth: string } {
+  const baseDay = purchaseDate.getUTCDate();
+  let targetYear: number;
+  let targetMonthIndex: number;
+
+  if (billingMonth && /^\d{4}-(0[1-9]|1[0-2])$/.test(billingMonth)) {
+    const [yStr, mStr] = billingMonth.split('-');
+    targetYear = parseInt(yStr, 10);
+    targetMonthIndex = parseInt(mStr, 10) - 1;
+  } else {
+    const nextDate = calculateInstallmentDate(purchaseDate, 1);
+    targetYear = nextDate.getUTCFullYear();
+    targetMonthIndex = nextDate.getUTCMonth();
+  }
+
+  const daysInMonth = new Date(Date.UTC(targetYear, targetMonthIndex + 1, 0)).getUTCDate();
+  const targetDay = Math.min(baseDay, daysInMonth);
+  const date = new Date(Date.UTC(targetYear, targetMonthIndex, targetDay, 12, 0, 0, 0));
+  return { date, billingMonth: formatYearMonth(date) };
 }
 
 export interface MockUser {
@@ -374,14 +404,15 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
 
     // 2. Expenses routes
     if (pathname === '/expenses' && method === 'GET') {
-      let filtered = [...expenses];
       const type = url.searchParams.get('type');
       const scope = url.searchParams.get('scope');
       const month = url.searchParams.get('month');
 
-      if (month) {
-        filtered = filtered.filter((e) => !e.date || e.date.slice(0, 7) === month);
-      }
+      const monthScoped = month
+        ? expenses.filter((e) => !e.date || e.date.slice(0, 7) === month)
+        : [...expenses];
+
+      let filtered = [...monthScoped];
       if (type) {
         filtered = filtered.filter((e) => (e.type || 'EXPENSE') === type);
       }
@@ -389,20 +420,20 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
         filtered = filtered.filter((e) => e.scope === scope);
       }
 
-      const totalExpense = expenses
+      const totalExpense = monthScoped
         .filter((e) => (e.type || 'EXPENSE') === 'EXPENSE')
         .reduce((sum, e) => sum + Number(e.amount || 0), 0);
 
-      const totalIncome = expenses
+      const totalIncome = monthScoped
         .filter((e) => e.type === 'INCOME')
         .reduce((sum, e) => sum + Number(e.amount || 0), 0);
 
       const myIncome = totalIncome;
-      const myPrivateExpenses = expenses
+      const myPrivateExpenses = monthScoped
         .filter((e) => (e.type || 'EXPENSE') === 'EXPENSE' && e.scope === RecordScope.PRIVATE)
         .reduce((sum, e) => sum + Number(e.amount || 0), 0);
 
-      const totalShared = expenses
+      const totalShared = monthScoped
         .filter((e) => (e.type || 'EXPENSE') === 'EXPENSE' && e.scope === RecordScope.SHARED)
         .reduce((sum, e) => sum + Number(e.amount || 0), 0);
 
@@ -430,7 +461,7 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
             totalShared,
             userShareOfShared: myShareOfSharedExpenses,
             partnerPrivate: 0,
-            month: new Date().toISOString().slice(0, 7),
+            month: month || new Date().toISOString().slice(0, 7),
           },
         },
       });
@@ -438,13 +469,28 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
 
     if (pathname === '/expenses' && method === 'POST') {
       const body = route.request().postDataJSON();
+      const isCreditCard =
+        body.paymentMethod === 'CREDIT_CARD' && body.type !== TransactionType.INCOME;
+      const rawPurchaseDate = body.purchaseDate
+        ? new Date(body.purchaseDate)
+        : body.date
+          ? new Date(body.date)
+          : new Date();
+      const billingInfo = isCreditCard
+        ? resolveMockBillingDate(rawPurchaseDate, body.billingMonth)
+        : null;
+
       if (body.totalInstallments && body.totalInstallments > 1) {
         const N = body.totalInstallments;
         const totalAmount = Number(body.amount);
         const baseInstallmentAmount = Math.floor((totalAmount / N) * 100) / 100;
         const remainder = Math.round((totalAmount - (baseInstallmentAmount * N)) * 100) / 100;
         const installmentGroupId = 'inst-grp-' + Date.now();
-        const baseDate = body.date ? new Date(body.date) : new Date();
+        const baseDate = isCreditCard
+          ? billingInfo!.date
+          : body.date
+            ? new Date(body.date)
+            : new Date();
 
         const createdList = [];
         for (let i = 1; i <= N; i++) {
@@ -458,6 +504,10 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
             description: currentDesc,
             amount: currentAmount,
             date: instDate.toISOString(),
+            paymentMethod: isCreditCard ? 'CREDIT_CARD' : 'STANDARD',
+            purchaseDate: isCreditCard ? rawPurchaseDate.toISOString() : null,
+            billingMonth: isCreditCard ? formatYearMonth(instDate) : null,
+            cardName: isCreditCard ? (body.cardName || null) : null,
             userId: currentUser?.id,
             householdId: currentUser?.householdId,
             installmentGroupId,
@@ -475,7 +525,11 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
         ...body,
         userId: currentUser?.id,
         householdId: currentUser?.householdId,
-        date: body.date || new Date().toISOString(),
+        date: isCreditCard ? billingInfo!.date.toISOString() : (body.date || new Date().toISOString()),
+        paymentMethod: isCreditCard ? 'CREDIT_CARD' : 'STANDARD',
+        purchaseDate: isCreditCard ? rawPurchaseDate.toISOString() : null,
+        billingMonth: isCreditCard ? billingInfo!.billingMonth : null,
+        cardName: isCreditCard ? (body.cardName || null) : null,
       };
       expenses.unshift(newExpense);
       return route.fulfill({ status: 201, json: newExpense });
@@ -586,6 +640,7 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
               paidByName: currentUser?.name,
               installmentNumber: 9,
               totalInstallments: 10,
+              projectedPastInstallments: 8,
               projectedFutureInstallments: 1,
               status: 'VALID',
               errors: [],
@@ -633,6 +688,8 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
             totalExpenseAmount: 604.5,
             totalIncomeAmount: 0,
             projectedInstallmentsCount: 1,
+            projectedPastCount: 8,
+            projectedFutureCount: 1,
           },
         },
       });
@@ -691,10 +748,22 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
     if (pathname === '/expenses/import/commit' && method === 'POST') {
       const body = route.request().postDataJSON();
       const items = Array.isArray(body?.items) ? body.items : [];
-      const propagate = body?.propagateInstallments !== false;
+      const isCreditCardBill = Boolean(body?.isCreditCardBill);
+      const billMonth = body?.billingMonth || null;
+      const billCardName = body?.cardName ? String(body.cardName).trim() : null;
+      const propagatePast =
+        body?.propagatePastInstallments !== undefined
+          ? Boolean(body.propagatePastInstallments)
+          : body?.propagateInstallments !== false;
+      const propagateFuture =
+        body?.propagateFutureInstallments !== undefined
+          ? Boolean(body.propagateFutureInstallments)
+          : body?.propagateInstallments !== false;
+
       let sharedCount = 0;
       let privateCount = 0;
-      let projectedInstallmentsCount = 0;
+      let projectedPastCount = 0;
+      let projectedFutureCount = 0;
 
       for (const item of items) {
         const pushRow = (rowItem: any) => {
@@ -714,32 +783,79 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
             ? `grp-imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
             : null;
 
+        const origPurchaseDate = new Date(item.date);
+        const isCardRow = isCreditCardBill && item.type !== TransactionType.INCOME;
+        const competenceDate = isCardRow
+          ? resolveMockBillingDate(origPurchaseDate, billMonth).date
+          : origPurchaseDate;
+
         pushRow({
           ...item,
+          date: competenceDate.toISOString(),
+          paymentMethod: isCardRow ? 'CREDIT_CARD' : 'STANDARD',
+          purchaseDate: isCardRow ? origPurchaseDate.toISOString() : null,
+          billingMonth: isCardRow ? formatYearMonth(competenceDate) : null,
+          cardName: isCardRow ? billCardName : null,
           ...(groupId ? { installmentGroupId: groupId } : {}),
         });
 
         if (
-          propagate &&
+          item.type !== TransactionType.INCOME &&
           item.installmentNumber &&
-          item.totalInstallments &&
-          item.installmentNumber < item.totalInstallments
+          item.totalInstallments
         ) {
-          const baseDate = new Date(item.date);
-          for (let nextNum = item.installmentNumber + 1; nextNum <= item.totalInstallments; nextNum++) {
-            const nextDate = calculateInstallmentDate(baseDate, nextNum - item.installmentNumber);
-            const pad = Math.max(String(item.installmentNumber).length, String(item.totalInstallments).length, 2);
-            const nextMarker = `(${String(nextNum).padStart(pad, '0')}/${String(item.totalInstallments).padStart(pad, '0')})`;
-            const nextDesc = item.description.replace(/\(\s*\d{1,2}\s*\/\s*\d{1,2}\s*\)/, nextMarker);
-            pushRow({
-              ...item,
-              description: nextDesc,
-              date: nextDate.toISOString(),
-              installmentGroupId: groupId,
-              installmentNumber: nextNum,
-              totalInstallments: item.totalInstallments,
-            });
-            projectedInstallmentsCount++;
+          const pad = Math.max(
+            String(item.installmentNumber).length,
+            String(item.totalInstallments).length,
+            2,
+          );
+
+          if (propagatePast && item.installmentNumber > 1) {
+            for (let prevNum = 1; prevNum < item.installmentNumber; prevNum++) {
+              const prevDate = calculateInstallmentDate(
+                competenceDate,
+                prevNum - item.installmentNumber,
+              );
+              const prevMarker = `(${String(prevNum).padStart(pad, '0')}/${String(item.totalInstallments).padStart(pad, '0')})`;
+              const prevDesc = item.description.replace(/\(\s*\d{1,2}\s*\/\s*\d{1,2}\s*\)/, prevMarker);
+              pushRow({
+                ...item,
+                description: prevDesc,
+                date: prevDate.toISOString(),
+                paymentMethod: isCardRow ? 'CREDIT_CARD' : 'STANDARD',
+                purchaseDate: isCardRow ? origPurchaseDate.toISOString() : null,
+                billingMonth: isCardRow ? formatYearMonth(prevDate) : null,
+                cardName: isCardRow ? billCardName : null,
+                installmentGroupId: groupId,
+                installmentNumber: prevNum,
+                totalInstallments: item.totalInstallments,
+              });
+              projectedPastCount++;
+            }
+          }
+
+          if (propagateFuture && item.installmentNumber < item.totalInstallments) {
+            for (let nextNum = item.installmentNumber + 1; nextNum <= item.totalInstallments; nextNum++) {
+              const nextDate = calculateInstallmentDate(
+                competenceDate,
+                nextNum - item.installmentNumber,
+              );
+              const nextMarker = `(${String(nextNum).padStart(pad, '0')}/${String(item.totalInstallments).padStart(pad, '0')})`;
+              const nextDesc = item.description.replace(/\(\s*\d{1,2}\s*\/\s*\d{1,2}\s*\)/, nextMarker);
+              pushRow({
+                ...item,
+                description: nextDesc,
+                date: nextDate.toISOString(),
+                paymentMethod: isCardRow ? 'CREDIT_CARD' : 'STANDARD',
+                purchaseDate: isCardRow ? origPurchaseDate.toISOString() : null,
+                billingMonth: isCardRow ? formatYearMonth(nextDate) : null,
+                cardName: isCardRow ? billCardName : null,
+                installmentGroupId: groupId,
+                installmentNumber: nextNum,
+                totalInstallments: item.totalInstallments,
+              });
+              projectedFutureCount++;
+            }
           }
         }
       }
@@ -751,7 +867,9 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
           sharedCount,
           privateCount,
           skippedCount: 0,
-          projectedInstallmentsCount,
+          projectedInstallmentsCount: projectedFutureCount,
+          projectedPastCount,
+          projectedFutureCount,
         },
       });
     }
@@ -824,7 +942,37 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
         return route.fulfill({ status: 200, json: existing });
       }
 
-      Object.assign(existing, body);
+      const isCreditCard =
+        (body.paymentMethod || existing.paymentMethod) === 'CREDIT_CARD' &&
+        (body.type || existing.type) !== TransactionType.INCOME;
+      const effectiveDate = body.date ? new Date(body.date) : new Date(existing.date);
+      if (body.paymentMethod === 'STANDARD') {
+        Object.assign(existing, body, {
+          paymentMethod: 'STANDARD',
+          purchaseDate: null,
+          billingMonth: null,
+          cardName: null,
+        });
+      } else if (isCreditCard) {
+        const rawPurchase = body.purchaseDate
+          ? new Date(body.purchaseDate)
+          : existing.purchaseDate
+            ? new Date(existing.purchaseDate)
+            : effectiveDate;
+        const resolved = resolveMockBillingDate(
+          rawPurchase,
+          body.billingMonth !== undefined ? body.billingMonth : existing.billingMonth,
+        );
+        Object.assign(existing, body, {
+          paymentMethod: 'CREDIT_CARD',
+          date: resolved.date.toISOString(),
+          purchaseDate: rawPurchase.toISOString(),
+          billingMonth: resolved.billingMonth,
+          cardName: body.cardName !== undefined ? body.cardName : existing.cardName,
+        });
+      } else {
+        Object.assign(existing, body);
+      }
       return route.fulfill({ status: 200, json: existing });
     }
 

@@ -28,7 +28,35 @@ interface ExpenseImportModalProps {
   visible: boolean;
   onClose: () => void;
   hasHousehold: boolean;
+  defaultBillingMonth?: string;
 }
+
+const IMPORT_MONTH_NAMES = [
+  'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+  'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro',
+];
+
+const getCurrentYearMonth = (): string => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const shiftYearMonth = (ym: string, delta: number): string => {
+  const [yStr, mStr] = ym.split('-');
+  const y = parseInt(yStr, 10);
+  const m = parseInt(mStr, 10);
+  if (isNaN(y) || isNaN(m)) return getCurrentYearMonth();
+  const total = y * 12 + (m - 1) + delta;
+  const targetYear = Math.floor(total / 12);
+  const targetMonth = (((total % 12) + 12) % 12) + 1;
+  return `${targetYear}-${String(targetMonth).padStart(2, '0')}`;
+};
+
+const formatYearMonthLabel = (ym: string): string => {
+  const [yStr, mStr] = ym.split('-');
+  const mIdx = parseInt(mStr, 10) - 1;
+  return `${IMPORT_MONTH_NAMES[mIdx] || mStr}/${yStr}`;
+};
 
 const MAPPING_FIELD_LABELS: Array<{ key: keyof ColumnMappingDto; label: string }> = [
   { key: 'date', label: 'Data' },
@@ -45,6 +73,7 @@ export function ExpenseImportModal({
   visible,
   onClose,
   hasHousehold,
+  defaultBillingMonth,
 }: ExpenseImportModalProps) {
   const { theme, isDark } = useTheme();
   const webFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -71,7 +100,11 @@ export function ExpenseImportModal({
   const [selectedRows, setSelectedRows] = useState<Record<number, boolean>>({});
   const [showMappingEditor, setShowMappingEditor] = useState(false);
   const [customMapping, setCustomMapping] = useState<ColumnMappingDto>({});
-  const [propagateInstallments, setPropagateInstallments] = useState(true);
+  const [isCreditCardBill, setIsCreditCardBill] = useState(false);
+  const [billingMonth, setBillingMonth] = useState<string>(() => defaultBillingMonth || getCurrentYearMonth());
+  const [cardName, setCardName] = useState('');
+  const [propagatePastInstallments, setPropagatePastInstallments] = useState(true);
+  const [propagateFutureInstallments, setPropagateFutureInstallments] = useState(true);
   const [commitResult, setCommitResult] = useState<CommitExpensesImportResponseDto | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [needsGoogleReauth, setNeedsGoogleReauth] = useState(false);
@@ -96,7 +129,11 @@ export function ExpenseImportModal({
     setSelectedRows({});
     setShowMappingEditor(false);
     setCustomMapping({});
-    setPropagateInstallments(true);
+    setIsCreditCardBill(false);
+    setBillingMonth(defaultBillingMonth || getCurrentYearMonth());
+    setCardName('');
+    setPropagatePastInstallments(true);
+    setPropagateFutureInstallments(true);
     setCommitResult(null);
     setErrorMsg(null);
     setNeedsGoogleReauth(false);
@@ -262,24 +299,46 @@ export function ExpenseImportModal({
       r.description,
   );
 
-  const projectedInstallmentsTotal = propagateInstallments
-    ? selectedValidRows.reduce(
-        (sum, r) =>
-          sum +
-          (r.totalInstallments && r.installmentNumber && r.installmentNumber < r.totalInstallments
-            ? r.totalInstallments - r.installmentNumber
-            : 0),
-        0,
-      )
-    : 0;
+  const rawProjectedPastTotal = selectedValidRows.reduce((sum, r) => {
+    const past =
+      r.projectedPastInstallments ??
+      (r.installmentNumber && r.installmentNumber > 1 ? r.installmentNumber - 1 : 0);
+    return sum + past;
+  }, 0);
+
+  const rawProjectedFutureTotal = selectedValidRows.reduce((sum, r) => {
+    const future =
+      r.projectedFutureInstallments ??
+      (r.totalInstallments && r.installmentNumber && r.installmentNumber < r.totalInstallments
+        ? r.totalInstallments - r.installmentNumber
+        : 0);
+    return sum + future;
+  }, 0);
+
+  const projectedPastTotal = propagatePastInstallments ? rawProjectedPastTotal : 0;
+  const projectedFutureTotal = propagateFutureInstallments ? rawProjectedFutureTotal : 0;
+  const projectedInstallmentsTotal = projectedPastTotal + projectedFutureTotal;
 
   const handleCommit = async () => {
     if (!preview || selectedValidRows.length === 0 || isBusy) return;
+    if (isCreditCardBill && /(?:\d[\s-]?){13,19}/.test(cardName)) {
+      setErrorMsg('Informe apenas o apelido do cartão, nunca o número completo.');
+      return;
+    }
     setErrorMsg(null);
     try {
       const res = await commitImport({
         source: preview.source,
-        propagateInstallments,
+        isCreditCardBill,
+        ...(isCreditCardBill
+          ? {
+              billingMonth,
+              ...(cardName.trim() ? { cardName: cardName.trim() } : {}),
+            }
+          : {}),
+        propagateInstallments: propagatePastInstallments || propagateFutureInstallments,
+        propagatePastInstallments,
+        propagateFutureInstallments,
         items: selectedValidRows.map((r) => ({
           description: r.description,
           amount: Number(r.amount),
@@ -659,38 +718,166 @@ export function ExpenseImportModal({
                   </View>
                 )}
 
-                {/* Toggle Propagação Automática de Parcelas */}
-                {selectedValidRows.some(
-                  (r) => r.totalInstallments && r.installmentNumber && r.installmentNumber < r.totalInstallments,
-                ) && (
+                {/* Fatura de Cartão de Crédito */}
+                <View
+                  style={[
+                    styles.mappingToggle,
+                    {
+                      flexDirection: 'column',
+                      alignItems: 'stretch',
+                      gap: 10,
+                      backgroundColor: isCreditCardBill
+                        ? isDark
+                          ? 'rgba(59,130,246,0.14)'
+                          : '#EFF6FF'
+                        : theme.surfaceSubtle,
+                      borderColor: isCreditCardBill ? theme.primary : theme.border,
+                    },
+                  ]}
+                >
                   <TouchableOpacity
-                    testID="toggle-propagate-installments"
+                    testID="toggle-credit-card-bill"
                     activeOpacity={0.8}
-                    onPress={() => setPropagateInstallments((v) => !v)}
+                    onPress={() => setIsCreditCardBill((v) => !v)}
+                    style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
+                  >
+                    <View style={{ flex: 1, marginRight: 8 }}>
+                      <Text style={{ fontSize: 12.5, fontWeight: '700', color: theme.textPrimary }}>
+                        💳 Esta planilha é uma fatura de cartão de crédito?
+                      </Text>
+                      <Text style={{ fontSize: 11, color: theme.textSecondary, marginTop: 2 }}>
+                        Os itens entrarão no mês da fatura escolhida, mantendo a data original da compra
+                      </Text>
+                    </View>
+                    <Text style={{ fontSize: 16 }}>
+                      {isCreditCardBill ? '☑️' : '⬜'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  {isCreditCardBill && (
+                    <View
+                      style={{
+                        paddingTop: 10,
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: theme.border,
+                        gap: 10,
+                      }}
+                    >
+                      <View>
+                        <Text style={{ fontSize: 11.5, fontWeight: '700', color: theme.textSecondary, marginBottom: 6 }}>
+                          Mês de Pagamento da Fatura
+                        </Text>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            backgroundColor: theme.surface,
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            borderColor: theme.border,
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                          }}
+                        >
+                          <TouchableOpacity
+                            testID="import-billing-month-prev"
+                            onPress={() => setBillingMonth((prev) => shiftYearMonth(prev, -1))}
+                            style={{ paddingHorizontal: 10, paddingVertical: 4 }}
+                          >
+                            <Text style={{ fontSize: 16, fontWeight: '800', color: theme.primary }}>◀</Text>
+                          </TouchableOpacity>
+                          <Text
+                            testID="import-billing-month-label"
+                            style={{ fontSize: 13.5, fontWeight: '800', color: theme.textPrimary }}
+                          >
+                            {formatYearMonthLabel(billingMonth)}
+                          </Text>
+                          <TouchableOpacity
+                            testID="import-billing-month-next"
+                            onPress={() => setBillingMonth((prev) => shiftYearMonth(prev, 1))}
+                            style={{ paddingHorizontal: 10, paddingVertical: 4 }}
+                          >
+                            <Text style={{ fontSize: 16, fontWeight: '800', color: theme.primary }}>▶</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+
+                      <Input
+                        testID="input-import-card-name"
+                        label="Nome do Cartão (Opcional)"
+                        placeholder="Ex: Nubank, Itaú (apenas apelido)"
+                        value={cardName}
+                        onChangeText={setCardName}
+                        maxLength={40}
+                      />
+                    </View>
+                  )}
+                </View>
+
+                {/* Toggles Bidirecionais de Propagação de Parcelas */}
+                {rawProjectedPastTotal > 0 && (
+                  <TouchableOpacity
+                    testID="toggle-propagate-past-installments"
+                    activeOpacity={0.8}
+                    onPress={() => setPropagatePastInstallments((v) => !v)}
                     style={[
                       styles.mappingToggle,
                       {
-                        backgroundColor: propagateInstallments
+                        backgroundColor: propagatePastInstallments
                           ? isDark
-                            ? 'rgba(59,130,246,0.14)'
-                            : '#EFF6FF'
+                            ? 'rgba(139,92,246,0.14)'
+                            : '#F5F3FF'
                           : theme.surfaceSubtle,
-                        borderColor: propagateInstallments ? theme.primary : theme.border,
+                        borderColor: propagatePastInstallments ? '#7C3AED' : theme.border,
                       },
                     ]}
                   >
                     <View style={{ flex: 1, marginRight: 8 }}>
                       <Text style={{ fontSize: 12.5, fontWeight: '700', color: theme.textPrimary }}>
-                        💳 Propagar parcelas futuras automaticamente
+                        ⏪ Propagar parcelas anteriores
                       </Text>
                       <Text style={{ fontSize: 11, color: theme.textSecondary, marginTop: 2 }}>
-                        {propagateInstallments
-                          ? `Lança automaticamente +${projectedInstallmentsTotal} parcela(s) restante(s) nos próximos meses`
-                          : 'Importa apenas a parcela presente na planilha'}
+                        {propagatePastInstallments
+                          ? `Lança automaticamente +${rawProjectedPastTotal} parcela(s) anterior(es) para histórico`
+                          : 'Não gera parcelas anteriores nos meses passados'}
                       </Text>
                     </View>
                     <Text style={{ fontSize: 16 }}>
-                      {propagateInstallments ? '☑️' : '⬜'}
+                      {propagatePastInstallments ? '☑️' : '⬜'}
+                    </Text>
+                  </TouchableOpacity>
+                )}
+
+                {rawProjectedFutureTotal > 0 && (
+                  <TouchableOpacity
+                    testID="toggle-propagate-future-installments"
+                    activeOpacity={0.8}
+                    onPress={() => setPropagateFutureInstallments((v) => !v)}
+                    style={[
+                      styles.mappingToggle,
+                      {
+                        backgroundColor: propagateFutureInstallments
+                          ? isDark
+                            ? 'rgba(59,130,246,0.14)'
+                            : '#EFF6FF'
+                          : theme.surfaceSubtle,
+                        borderColor: propagateFutureInstallments ? theme.primary : theme.border,
+                      },
+                    ]}
+                  >
+                    <View style={{ flex: 1, marginRight: 8 }}>
+                      <Text style={{ fontSize: 12.5, fontWeight: '700', color: theme.textPrimary }}>
+                        ⏩ Propagar parcelas futuras
+                      </Text>
+                      <Text style={{ fontSize: 11, color: theme.textSecondary, marginTop: 2 }}>
+                        {propagateFutureInstallments
+                          ? `Lança automaticamente +${rawProjectedFutureTotal} parcela(s) restante(s) nos próximos meses`
+                          : 'Não gera parcelas futuras nos próximos meses'}
+                      </Text>
+                    </View>
+                    <Text style={{ fontSize: 16 }}>
+                      {propagateFutureInstallments ? '☑️' : '⬜'}
                     </Text>
                   </TouchableOpacity>
                 )}
@@ -761,22 +948,33 @@ export function ExpenseImportModal({
                           </Text>
                         </View>
 
-                        {row.installmentNumber && row.totalInstallments && (
-                          <Text
-                            style={{
-                              fontSize: 11,
-                              color: isDark ? '#60A5FA' : '#2563EB',
-                              fontWeight: '700',
-                              marginTop: 4,
-                            }}
-                          >
-                            {row.installmentNumber < row.totalInstallments
-                              ? propagateInstallments
-                                ? `💳 Parcela ${row.installmentNumber}/${row.totalInstallments} • Propagará +${row.totalInstallments - row.installmentNumber} parcela(s) nos próximos meses`
-                                : `💳 Parcela ${row.installmentNumber}/${row.totalInstallments} (sem propagação)`
-                              : `💳 Última parcela (${row.installmentNumber}/${row.totalInstallments})`}
-                          </Text>
-                        )}
+                        {row.installmentNumber && row.totalInstallments && (() => {
+                          const rowPast =
+                            row.projectedPastInstallments ??
+                            (row.installmentNumber > 1 ? row.installmentNumber - 1 : 0);
+                          const rowFuture =
+                            row.projectedFutureInstallments ??
+                            (row.installmentNumber < row.totalInstallments
+                              ? row.totalInstallments - row.installmentNumber
+                              : 0);
+                          const parts: string[] = [];
+                          if (propagatePastInstallments && rowPast > 0) parts.push(`+${rowPast} ant.`);
+                          if (propagateFutureInstallments && rowFuture > 0) parts.push(`+${rowFuture} fut.`);
+                          return (
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                color: isDark ? '#60A5FA' : '#2563EB',
+                                fontWeight: '700',
+                                marginTop: 4,
+                              }}
+                            >
+                              {parts.length > 0
+                                ? `💳 Parcela ${row.installmentNumber}/${row.totalInstallments} (${parts.join(' • ')})`
+                                : `💳 Parcela ${row.installmentNumber}/${row.totalInstallments}`}
+                            </Text>
+                          );
+                        })()}
                         {row.isDuplicate && (
                           <Text style={{ fontSize: 11, color: '#D97706', fontWeight: '700', marginTop: 4 }}>
                             ⚠ Possível duplicata detectada (desmarcada por padrão)
@@ -839,9 +1037,15 @@ export function ExpenseImportModal({
                 <Text style={{ fontSize: 13, color: theme.textPrimary }}>
                   • Privados: {commitResult.privateCount}
                 </Text>
-                {!!commitResult.projectedInstallmentsCount && commitResult.projectedInstallmentsCount > 0 && (
+                {!!commitResult.projectedPastCount && commitResult.projectedPastCount > 0 && (
                   <Text style={{ fontSize: 13, color: theme.textPrimary }}>
-                    • Parcelas futuras projetadas: {commitResult.projectedInstallmentsCount}
+                    • Parcelas anteriores geradas: {commitResult.projectedPastCount}
+                  </Text>
+                )}
+                {((commitResult.projectedFutureCount ?? commitResult.projectedInstallmentsCount ?? 0) > 0) && (
+                  <Text style={{ fontSize: 13, color: theme.textPrimary }}>
+                    • Parcelas futuras projetadas:{' '}
+                    {commitResult.projectedFutureCount ?? commitResult.projectedInstallmentsCount}
                   </Text>
                 )}
                 <View style={{ marginTop: 8 }}>

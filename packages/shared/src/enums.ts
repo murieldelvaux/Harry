@@ -8,6 +8,11 @@ export enum TransactionType {
   INCOME = 'INCOME',
 }
 
+export enum PaymentMethod {
+  STANDARD = 'STANDARD',
+  CREDIT_CARD = 'CREDIT_CARD',
+}
+
 export enum ExpenseCategory {
   HOUSING = 'HOUSING',
   FOOD_MARKET = 'FOOD_MARKET',

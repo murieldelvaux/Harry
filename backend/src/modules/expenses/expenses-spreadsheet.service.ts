@@ -8,6 +8,7 @@ import {
   ImportExpensesPreviewResponseDto,
   ImportPreviewRowDto,
   ImportSource,
+  PaymentMethod,
   RecordScope,
   TransactionType,
 } from '../../../../packages/shared/src';
@@ -22,6 +23,10 @@ export interface ExportableExpenseItem {
   type: TransactionType | string;
   category: ExpenseCategory | string;
   date: string | Date;
+  paymentMethod?: PaymentMethod | string;
+  purchaseDate?: string | Date | null;
+  billingMonth?: string | null;
+  cardName?: string | null;
   scope: RecordScope | string;
   paidByName?: string | null;
   authorName?: string | null;
@@ -273,7 +278,19 @@ export class ExpensesSpreadsheetService {
   }
 
   buildExportMatrix(expenses: ExportableExpenseItem[]): Array<Array<string | number>> {
-    const header = ['Data', 'Descrição', 'Valor', 'Tipo', 'Categoria', 'Escopo', 'Pago por', 'Parcela'];
+    const header = [
+      'Data',
+      'Descrição',
+      'Valor',
+      'Tipo',
+      'Categoria',
+      'Escopo',
+      'Pago por',
+      'Parcela',
+      'Pagamento',
+      'Data Compra',
+      'Cartão',
+    ];
     const rows = expenses.map((exp) => {
       const typeLabel = exp.type === TransactionType.INCOME ? 'Ganho' : 'Gasto';
       const scopeLabel = exp.scope === RecordScope.SHARED ? 'Compartilhado' : 'Privado';
@@ -282,6 +299,9 @@ export class ExpensesSpreadsheetService {
         exp.totalInstallments && exp.totalInstallments > 1
           ? `${exp.installmentNumber || 1}/${exp.totalInstallments}`
           : '';
+      const isCreditCard = exp.paymentMethod === PaymentMethod.CREDIT_CARD;
+      const paymentLabel = isCreditCard ? 'Cartão de Crédito' : 'À vista';
+      const purchaseDateStr = exp.purchaseDate ? this.formatDateBr(exp.purchaseDate) : '';
 
       return [
         this.formatDateBr(exp.date),
@@ -292,6 +312,9 @@ export class ExpensesSpreadsheetService {
         scopeLabel,
         this.sanitizeFormulaCell(payer),
         installment,
+        paymentLabel,
+        purchaseDateStr,
+        this.sanitizeFormulaCell(exp.cardName || ''),
       ];
     });
     return [header, ...rows];
@@ -333,6 +356,9 @@ export class ExpensesSpreadsheetService {
       { header: 'Escopo', key: 'scope', width: 16 },
       { header: 'Pago por', key: 'paidBy', width: 20 },
       { header: 'Parcela', key: 'installment', width: 12 },
+      { header: 'Pagamento', key: 'paymentMethod', width: 18 },
+      { header: 'Data Compra', key: 'purchaseDate', width: 14 },
+      { header: 'Cartão', key: 'cardName', width: 18 },
     ];
 
     const headerRow = sheet.getRow(1);
@@ -345,6 +371,7 @@ export class ExpensesSpreadsheetService {
     headerRow.alignment = { vertical: 'middle', horizontal: 'left' };
 
     for (const exp of expenses) {
+      const isCreditCard = exp.paymentMethod === PaymentMethod.CREDIT_CARD;
       const row = sheet.addRow({
         date: this.formatDateBr(exp.date),
         description: this.sanitizeFormulaCell(exp.description),
@@ -357,11 +384,14 @@ export class ExpensesSpreadsheetService {
           exp.totalInstallments && exp.totalInstallments > 1
             ? `${exp.installmentNumber || 1}/${exp.totalInstallments}`
             : '',
+        paymentMethod: isCreditCard ? 'Cartão de Crédito' : 'À vista',
+        purchaseDate: exp.purchaseDate ? this.formatDateBr(exp.purchaseDate) : '',
+        cardName: this.sanitizeFormulaCell(exp.cardName || ''),
       });
       row.getCell('amount').numFmt = '#,##0.00';
     }
 
-    sheet.autoFilter = 'A1:H1';
+    sheet.autoFilter = 'A1:K1';
 
     const summarySheet = workbook.addWorksheet('Resumo');
     summarySheet.columns = [
@@ -748,7 +778,8 @@ export class ExpensesSpreadsheetService {
     let duplicateCount = 0;
     let totalExpenseAmount = 0;
     let totalIncomeAmount = 0;
-    let projectedInstallmentsCount = 0;
+    let projectedPastCount = 0;
+    let projectedFutureCount = 0;
 
     for (let i = 1; i < cleanRows.length; i++) {
       const rawRow = cleanRows[i];
@@ -828,11 +859,16 @@ export class ExpensesSpreadsheetService {
         else totalExpenseAmount += absAmount;
       }
 
+      const projectedPastInstallments =
+        errors.length === 0 && !isDuplicate && installmentInfo
+          ? installmentInfo.installmentNumber - 1
+          : 0;
       const projectedFutureInstallments =
         errors.length === 0 && !isDuplicate && installmentInfo
           ? installmentInfo.remainingInstallments
           : 0;
-      projectedInstallmentsCount += projectedFutureInstallments;
+      projectedPastCount += projectedPastInstallments;
+      projectedFutureCount += projectedFutureInstallments;
 
       rows.push({
         rowNumber,
@@ -846,6 +882,7 @@ export class ExpensesSpreadsheetService {
         paidByName,
         installmentNumber: installmentInfo?.installmentNumber ?? null,
         totalInstallments: installmentInfo?.totalInstallments ?? null,
+        projectedPastInstallments,
         projectedFutureInstallments,
         status,
         errors,
@@ -873,7 +910,9 @@ export class ExpensesSpreadsheetService {
         duplicateCount,
         totalExpenseAmount: Number(totalExpenseAmount.toFixed(2)),
         totalIncomeAmount: Number(totalIncomeAmount.toFixed(2)),
-        projectedInstallmentsCount,
+        projectedInstallmentsCount: projectedFutureCount,
+        projectedPastCount,
+        projectedFutureCount,
       },
     };
   }

@@ -36,12 +36,54 @@ import {
   parseIsoToBrDate,
   parseBrDateToIso,
 } from '../../src/utils/format';
-import { ExpenseCategory, RecordScope, TransactionType, ExpenseDto, SettlementStatus } from '../../../packages/shared/src';
+import { ExpenseCategory, PaymentMethod, RecordScope, TransactionType, ExpenseDto, SettlementStatus } from '../../../packages/shared/src';
 
 const MONTH_NAMES = [
   'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
   'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'
 ];
+
+const getNextYearMonth = (isoOrBr?: string): string => {
+  let year: number;
+  let month: number; // 1-12
+  if (isoOrBr && /^\d{2}\/\d{2}\/\d{4}$/.test(isoOrBr)) {
+    const [, mm, yyyy] = isoOrBr.split('/');
+    year = parseInt(yyyy, 10);
+    month = parseInt(mm, 10);
+  } else if (isoOrBr && /^\d{4}-\d{2}/.test(isoOrBr)) {
+    const [yyyy, mm] = isoOrBr.slice(0, 7).split('-');
+    year = parseInt(yyyy, 10);
+    month = parseInt(mm, 10);
+  } else {
+    const d = new Date();
+    year = d.getFullYear();
+    month = d.getMonth() + 1;
+  }
+  month += 1;
+  if (month > 12) {
+    month = 1;
+    year += 1;
+  }
+  return `${year}-${String(month).padStart(2, '0')}`;
+};
+
+const shiftYearMonth = (ym: string, delta: number): string => {
+  const [yStr, mStr] = ym.split('-');
+  const y = parseInt(yStr, 10);
+  const m = parseInt(mStr, 10);
+  if (isNaN(y) || isNaN(m)) return getNextYearMonth();
+  const total = y * 12 + (m - 1) + delta;
+  const targetYear = Math.floor(total / 12);
+  const targetMonth = (((total % 12) + 12) % 12) + 1;
+  return `${targetYear}-${String(targetMonth).padStart(2, '0')}`;
+};
+
+const formatYearMonthLabel = (ym: string): string => {
+  const [yStr, mStr] = ym.split('-');
+  const mIdx = parseInt(mStr, 10) - 1;
+  const monthLabel = MONTH_NAMES[mIdx] || mStr;
+  return `${monthLabel}/${yStr}`;
+};
 
 const INCOME_CATEGORIES: ExpenseCategory[] = [
   ExpenseCategory.SALARY,
@@ -109,6 +151,10 @@ export default function ExpensesScreen() {
   const [closingNotes, setClosingNotes] = useState('');
   const [isInstallment, setIsInstallment] = useState(false);
   const [totalInstallments, setTotalInstallments] = useState(2);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(PaymentMethod.STANDARD);
+  const [billingMonth, setBillingMonth] = useState<string>(() => getNextYearMonth());
+  const [billingMonthEdited, setBillingMonthEdited] = useState(false);
+  const [cardName, setCardName] = useState('');
 
   // Format month string "YYYY-MM"
   const currentMonthStr = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}`;
@@ -263,6 +309,10 @@ export default function ExpensesScreen() {
     setCustomDate('');
     setIsInstallment(false);
     setTotalInstallments(2);
+    setPaymentMethod(PaymentMethod.STANDARD);
+    setBillingMonth(getNextYearMonth());
+    setBillingMonthEdited(false);
+    setCardName('');
     setCreateModalVisible(true);
   };
 
@@ -279,11 +329,21 @@ export default function ExpensesScreen() {
     const fullAmount = isInst ? Number(item.amount) * (item.totalInstallments || 1) : Number(item.amount);
     setAmount(maskCurrency(fullAmount));
 
+    const resolvedMethod = item.paymentMethod || PaymentMethod.STANDARD;
+    const sourceDateIso =
+      resolvedMethod === PaymentMethod.CREDIT_CARD && item.purchaseDate
+        ? item.purchaseDate
+        : item.date;
+
     setTransactionType(item.type || TransactionType.EXPENSE);
     setCategory(item.category);
     setScope(item.scope);
     setPaidByUserId(item.paidByUserId || item.userId || user?.id || '');
-    setCustomDate(parseIsoToBrDate(item.date));
+    setCustomDate(parseIsoToBrDate(sourceDateIso));
+    setPaymentMethod(resolvedMethod);
+    setBillingMonth(item.billingMonth || getNextYearMonth(sourceDateIso));
+    setBillingMonthEdited(Boolean(item.billingMonth));
+    setCardName(item.cardName || '');
     setEditModalVisible(true);
   };
 
@@ -292,6 +352,13 @@ export default function ExpensesScreen() {
     const numAmount = unmaskCurrency(amount);
     if (!description.trim() || isNaN(numAmount) || numAmount <= 0) {
       Alert.alert('Atenção', 'Informe uma descrição e um valor válido maior que zero.');
+      return;
+    }
+
+    const isCreditCard =
+      transactionType === TransactionType.EXPENSE && paymentMethod === PaymentMethod.CREDIT_CARD;
+    if (isCreditCard && /(?:\d[\s-]?){13,19}/.test(cardName)) {
+      Alert.alert('Atenção', 'Informe apenas o apelido do cartão, nunca o número completo.');
       return;
     }
 
@@ -306,6 +373,14 @@ export default function ExpensesScreen() {
         scope,
         paidByUserId: scope === RecordScope.SHARED ? (paidByUserId || user?.id) : user?.id,
         date: isoDate,
+        paymentMethod: isCreditCard ? PaymentMethod.CREDIT_CARD : PaymentMethod.STANDARD,
+        ...(isCreditCard
+          ? {
+              purchaseDate: isoDate,
+              billingMonth,
+              ...(cardName.trim() ? { cardName: cardName.trim() } : {}),
+            }
+          : {}),
         totalInstallments: (transactionType === TransactionType.EXPENSE && isInstallment && totalInstallments > 1)
           ? totalInstallments
           : undefined,
@@ -325,6 +400,13 @@ export default function ExpensesScreen() {
       return;
     }
 
+    const isCreditCard =
+      transactionType === TransactionType.EXPENSE && paymentMethod === PaymentMethod.CREDIT_CARD;
+    if (isCreditCard && /(?:\d[\s-]?){13,19}/.test(cardName)) {
+      Alert.alert('Atenção', 'Informe apenas o apelido do cartão, nunca o número completo.');
+      return;
+    }
+
     const isoDate = parseBrDateToIso(customDate);
 
     try {
@@ -338,6 +420,16 @@ export default function ExpensesScreen() {
           scope,
           paidByUserId: scope === RecordScope.SHARED ? (paidByUserId || editingExpense.userId) : editingExpense.userId,
           ...(isoDate && { date: isoDate }),
+          paymentMethod: isCreditCard ? PaymentMethod.CREDIT_CARD : PaymentMethod.STANDARD,
+          ...(isCreditCard
+            ? {
+                ...(isoDate ? { purchaseDate: isoDate } : {}),
+                billingMonth,
+                cardName: cardName.trim() ? cardName.trim() : null,
+              }
+            : {
+                cardName: null,
+              }),
           totalInstallments: (transactionType === TransactionType.EXPENSE && isInstallment && totalInstallments > 1)
             ? totalInstallments
             : (editingExpense.totalInstallments ? 1 : undefined),
@@ -1274,6 +1366,23 @@ export default function ExpensesScreen() {
                           </Text>
                         </View>
                       ) : null}
+                      {item.paymentMethod === PaymentMethod.CREDIT_CARD ? (
+                        <View
+                          testID={`expense-credit-card-badge-${item.id}`}
+                          style={{
+                            paddingHorizontal: 8,
+                            paddingVertical: 2,
+                            borderRadius: 8,
+                            backgroundColor: isDark ? 'rgba(59, 130, 246, 0.2)' : '#DBEAFE',
+                            borderColor: isDark ? 'rgba(59, 130, 246, 0.4)' : '#93C5FD',
+                            borderWidth: 1,
+                          }}
+                        >
+                          <Text style={{ fontSize: 10.5, fontWeight: '700', color: isDark ? '#93C5FD' : '#1D4ED8' }}>
+                            💳 {item.cardName ? item.cardName : 'Cartão'}
+                          </Text>
+                        </View>
+                      ) : null}
                       {item.totalInstallments && item.totalInstallments > 1 ? (
                         <View
                           testID={`expense-installment-badge-${item.id}`}
@@ -1294,6 +1403,14 @@ export default function ExpensesScreen() {
                       <Text style={[styles.cardDate, { color: theme.textMuted }]}>
                         {formatDate(item.date)}
                       </Text>
+                      {item.paymentMethod === PaymentMethod.CREDIT_CARD && item.purchaseDate ? (
+                        <Text
+                          testID={`expense-purchase-date-${item.id}`}
+                          style={[styles.cardDate, { color: theme.textMuted }]}
+                        >
+                          • Compra: {formatDate(item.purchaseDate)}
+                        </Text>
+                      ) : null}
                     </View>
                   </View>
 
@@ -2052,12 +2169,166 @@ export default function ExpensesScreen() {
 
               <CalendarDatePicker
                 testID="expense-create-date-picker"
-                label="Data (Opcional)"
+                label={
+                  transactionType === TransactionType.EXPENSE && paymentMethod === PaymentMethod.CREDIT_CARD
+                    ? 'Data da Compra (Opcional)'
+                    : 'Data (Opcional)'
+                }
                 placeholder="Hoje (Toque para escolher no calendário)"
                 value={customDate}
-                onChange={setCustomDate}
+                onChange={(val) => {
+                  setCustomDate(val);
+                  if (!billingMonthEdited) {
+                    setBillingMonth(getNextYearMonth(val));
+                  }
+                }}
                 outputFormat="BR"
               />
+
+              {/* FORMA DE PAGAMENTO / CARTÃO DE CRÉDITO */}
+              {transactionType === TransactionType.EXPENSE && (
+                <View style={{ marginTop: 4, marginBottom: 8 }}>
+                  <Text style={[styles.fieldLabel, { color: theme.textSecondary, marginBottom: 6 }]}>
+                    Forma de Pagamento
+                  </Text>
+                  <View style={styles.transactionTypeRow}>
+                    <TouchableOpacity
+                      testID="payment-method-standard"
+                      style={[
+                        styles.transactionTypeBtn,
+                        {
+                          backgroundColor:
+                            paymentMethod === PaymentMethod.STANDARD
+                              ? (isDark ? 'rgba(16, 185, 129, 0.16)' : '#ECFDF5')
+                              : theme.inputBg,
+                          borderColor:
+                            paymentMethod === PaymentMethod.STANDARD ? '#059669' : theme.inputBorder,
+                        },
+                      ]}
+                      onPress={() => setPaymentMethod(PaymentMethod.STANDARD)}
+                    >
+                      <Text style={{ fontSize: 15 }}>💵</Text>
+                      <Text
+                        style={[
+                          styles.transactionTypeText,
+                          {
+                            color: paymentMethod === PaymentMethod.STANDARD ? '#059669' : theme.textPrimary,
+                            fontWeight: paymentMethod === PaymentMethod.STANDARD ? '700' : '600',
+                          },
+                        ]}
+                      >
+                        À vista / Débito / Pix
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      testID="payment-method-credit-card"
+                      style={[
+                        styles.transactionTypeBtn,
+                        {
+                          backgroundColor:
+                            paymentMethod === PaymentMethod.CREDIT_CARD
+                              ? (isDark ? 'rgba(59, 130, 246, 0.2)' : '#EFF6FF')
+                              : theme.inputBg,
+                          borderColor:
+                            paymentMethod === PaymentMethod.CREDIT_CARD ? theme.primary : theme.inputBorder,
+                        },
+                      ]}
+                      onPress={() => {
+                        setPaymentMethod(PaymentMethod.CREDIT_CARD);
+                        if (!billingMonthEdited) {
+                          setBillingMonth(getNextYearMonth(customDate));
+                        }
+                      }}
+                    >
+                      <Text style={{ fontSize: 15 }}>💳</Text>
+                      <Text
+                        style={[
+                          styles.transactionTypeText,
+                          {
+                            color: paymentMethod === PaymentMethod.CREDIT_CARD ? theme.primary : theme.textPrimary,
+                            fontWeight: paymentMethod === PaymentMethod.CREDIT_CARD ? '700' : '600',
+                          },
+                        ]}
+                      >
+                        Cartão de Crédito
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {paymentMethod === PaymentMethod.CREDIT_CARD && (
+                    <View
+                      style={{
+                        marginTop: 10,
+                        padding: 12,
+                        borderRadius: 12,
+                        borderWidth: 1,
+                        borderColor: theme.primary,
+                        backgroundColor: isDark ? 'rgba(59, 130, 246, 0.1)' : '#EFF6FF',
+                        gap: 10,
+                      }}
+                    >
+                      <View>
+                        <Text style={[styles.fieldLabel, { color: theme.textSecondary, marginBottom: 6 }]}>
+                          Mês da Fatura (Competência)
+                        </Text>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            backgroundColor: theme.inputBg,
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            borderColor: theme.border,
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                          }}
+                        >
+                          <TouchableOpacity
+                            testID="billing-month-prev"
+                            onPress={() => {
+                              setBillingMonthEdited(true);
+                              setBillingMonth((prev) => shiftYearMonth(prev, -1));
+                            }}
+                            style={{ paddingHorizontal: 10, paddingVertical: 4 }}
+                          >
+                            <Text style={{ fontSize: 16, fontWeight: '800', color: theme.primary }}>◀</Text>
+                          </TouchableOpacity>
+                          <Text
+                            testID="billing-month-label"
+                            style={{ fontSize: 14, fontWeight: '800', color: theme.textPrimary }}
+                          >
+                            {formatYearMonthLabel(billingMonth)}
+                          </Text>
+                          <TouchableOpacity
+                            testID="billing-month-next"
+                            onPress={() => {
+                              setBillingMonthEdited(true);
+                              setBillingMonth((prev) => shiftYearMonth(prev, 1));
+                            }}
+                            style={{ paddingHorizontal: 10, paddingVertical: 4 }}
+                          >
+                            <Text style={{ fontSize: 16, fontWeight: '800', color: theme.primary }}>▶</Text>
+                          </TouchableOpacity>
+                        </View>
+                        <Text style={{ fontSize: 11.5, color: theme.textSecondary, marginTop: 4 }}>
+                          Lançamento será contabilizado na fatura de {formatYearMonthLabel(billingMonth)}
+                        </Text>
+                      </View>
+
+                      <Input
+                        testID="input-card-name"
+                        label="Nome do Cartão (Opcional)"
+                        placeholder="Ex: Nubank, Itaú (apenas apelido)"
+                        value={cardName}
+                        onChangeText={setCardName}
+                        maxLength={40}
+                      />
+                    </View>
+                  )}
+                </View>
+              )}
 
               {/* COMPRA PARCELADA */}
               {transactionType === TransactionType.EXPENSE && (
@@ -2443,12 +2714,166 @@ export default function ExpensesScreen() {
 
               <CalendarDatePicker
                 testID="expense-edit-date-picker"
-                label="Data"
+                label={
+                  transactionType === TransactionType.EXPENSE && paymentMethod === PaymentMethod.CREDIT_CARD
+                    ? 'Data da Compra'
+                    : 'Data'
+                }
                 placeholder="Escolher data no calendário"
                 value={customDate}
-                onChange={setCustomDate}
+                onChange={(val) => {
+                  setCustomDate(val);
+                  if (!billingMonthEdited) {
+                    setBillingMonth(getNextYearMonth(val));
+                  }
+                }}
                 outputFormat="BR"
               />
+
+              {/* FORMA DE PAGAMENTO / CARTÃO DE CRÉDITO */}
+              {transactionType === TransactionType.EXPENSE && (
+                <View style={{ marginTop: 4, marginBottom: 8 }}>
+                  <Text style={[styles.fieldLabel, { color: theme.textSecondary, marginBottom: 6 }]}>
+                    Forma de Pagamento
+                  </Text>
+                  <View style={styles.transactionTypeRow}>
+                    <TouchableOpacity
+                      testID="edit-payment-method-standard"
+                      style={[
+                        styles.transactionTypeBtn,
+                        {
+                          backgroundColor:
+                            paymentMethod === PaymentMethod.STANDARD
+                              ? (isDark ? 'rgba(16, 185, 129, 0.16)' : '#ECFDF5')
+                              : theme.inputBg,
+                          borderColor:
+                            paymentMethod === PaymentMethod.STANDARD ? '#059669' : theme.inputBorder,
+                        },
+                      ]}
+                      onPress={() => setPaymentMethod(PaymentMethod.STANDARD)}
+                    >
+                      <Text style={{ fontSize: 15 }}>💵</Text>
+                      <Text
+                        style={[
+                          styles.transactionTypeText,
+                          {
+                            color: paymentMethod === PaymentMethod.STANDARD ? '#059669' : theme.textPrimary,
+                            fontWeight: paymentMethod === PaymentMethod.STANDARD ? '700' : '600',
+                          },
+                        ]}
+                      >
+                        À vista / Débito / Pix
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      testID="edit-payment-method-credit-card"
+                      style={[
+                        styles.transactionTypeBtn,
+                        {
+                          backgroundColor:
+                            paymentMethod === PaymentMethod.CREDIT_CARD
+                              ? (isDark ? 'rgba(59, 130, 246, 0.2)' : '#EFF6FF')
+                              : theme.inputBg,
+                          borderColor:
+                            paymentMethod === PaymentMethod.CREDIT_CARD ? theme.primary : theme.inputBorder,
+                        },
+                      ]}
+                      onPress={() => {
+                        setPaymentMethod(PaymentMethod.CREDIT_CARD);
+                        if (!billingMonthEdited) {
+                          setBillingMonth(getNextYearMonth(customDate));
+                        }
+                      }}
+                    >
+                      <Text style={{ fontSize: 15 }}>💳</Text>
+                      <Text
+                        style={[
+                          styles.transactionTypeText,
+                          {
+                            color: paymentMethod === PaymentMethod.CREDIT_CARD ? theme.primary : theme.textPrimary,
+                            fontWeight: paymentMethod === PaymentMethod.CREDIT_CARD ? '700' : '600',
+                          },
+                        ]}
+                      >
+                        Cartão de Crédito
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {paymentMethod === PaymentMethod.CREDIT_CARD && (
+                    <View
+                      style={{
+                        marginTop: 10,
+                        padding: 12,
+                        borderRadius: 12,
+                        borderWidth: 1,
+                        borderColor: theme.primary,
+                        backgroundColor: isDark ? 'rgba(59, 130, 246, 0.1)' : '#EFF6FF',
+                        gap: 10,
+                      }}
+                    >
+                      <View>
+                        <Text style={[styles.fieldLabel, { color: theme.textSecondary, marginBottom: 6 }]}>
+                          Mês da Fatura (Competência)
+                        </Text>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            backgroundColor: theme.inputBg,
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            borderColor: theme.border,
+                            paddingHorizontal: 10,
+                            paddingVertical: 8,
+                          }}
+                        >
+                          <TouchableOpacity
+                            testID="edit-billing-month-prev"
+                            onPress={() => {
+                              setBillingMonthEdited(true);
+                              setBillingMonth((prev) => shiftYearMonth(prev, -1));
+                            }}
+                            style={{ paddingHorizontal: 10, paddingVertical: 4 }}
+                          >
+                            <Text style={{ fontSize: 16, fontWeight: '800', color: theme.primary }}>◀</Text>
+                          </TouchableOpacity>
+                          <Text
+                            testID="edit-billing-month-label"
+                            style={{ fontSize: 14, fontWeight: '800', color: theme.textPrimary }}
+                          >
+                            {formatYearMonthLabel(billingMonth)}
+                          </Text>
+                          <TouchableOpacity
+                            testID="edit-billing-month-next"
+                            onPress={() => {
+                              setBillingMonthEdited(true);
+                              setBillingMonth((prev) => shiftYearMonth(prev, 1));
+                            }}
+                            style={{ paddingHorizontal: 10, paddingVertical: 4 }}
+                          >
+                            <Text style={{ fontSize: 16, fontWeight: '800', color: theme.primary }}>▶</Text>
+                          </TouchableOpacity>
+                        </View>
+                        <Text style={{ fontSize: 11.5, color: theme.textSecondary, marginTop: 4 }}>
+                          Lançamento será contabilizado na fatura de {formatYearMonthLabel(billingMonth)}
+                        </Text>
+                      </View>
+
+                      <Input
+                        testID="edit-input-card-name"
+                        label="Nome do Cartão (Opcional)"
+                        placeholder="Ex: Nubank, Itaú (apenas apelido)"
+                        value={cardName}
+                        onChangeText={setCardName}
+                        maxLength={40}
+                      />
+                    </View>
+                  )}
+                </View>
+              )}
 
               {/* COMPRA PARCELADA */}
               {transactionType === TransactionType.EXPENSE && (
@@ -2756,6 +3181,7 @@ export default function ExpensesScreen() {
         visible={importModalVisible}
         onClose={() => setImportModalVisible(false)}
         hasHousehold={!!user?.householdId}
+        defaultBillingMonth={currentMonthStr}
       />
     </SafeAreaView>
   );

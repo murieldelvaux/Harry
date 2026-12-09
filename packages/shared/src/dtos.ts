@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   RecordScope,
   TransactionType,
+  PaymentMethod,
   ExpenseCategory,
   GoalStatus,
   AIIntent,
@@ -175,13 +176,30 @@ export interface HouseholdDetailDto {
 // -----------------------------------------------------------------------------
 // Expense, Settlement & Analytics DTOs (Tasks 3, 4, 5, 6)
 // -----------------------------------------------------------------------------
+export const BillingMonthSchema = z
+  .string()
+  .regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Mês da fatura deve estar no formato YYYY-MM');
+
+export const CardNameSchema = z
+  .string()
+  .trim()
+  .max(60, 'Nome do cartão deve ter no máximo 60 caracteres')
+  .refine(
+    (val) => !/\d{13,19}/.test(val.replace(/[\s-]/g, '')),
+    'Informe apenas o apelido do cartão, nunca o número completo',
+  );
+
 export const CreateExpenseDtoSchema = z.object({
   description: z.string().min(1, 'Descrição obrigatória'),
   amount: z.number().positive('O valor deve ser maior que zero'),
   type: z.nativeEnum(TransactionType).default(TransactionType.EXPENSE),
   category: z.nativeEnum(ExpenseCategory).default(ExpenseCategory.OTHER),
   scope: z.nativeEnum(RecordScope).default(RecordScope.PRIVATE),
-  date: z.string().optional(), // ISO date string
+  date: z.string().optional(), // ISO date string (data de competência/pagamento)
+  paymentMethod: z.nativeEnum(PaymentMethod).optional(),
+  purchaseDate: z.string().optional(), // ISO date string da compra original
+  billingMonth: BillingMonthSchema.optional(),
+  cardName: CardNameSchema.optional().nullable(),
   rawSource: z.string().optional(),
   paidByUserId: z.string().optional(),
   totalInstallments: z.number().int().min(1).max(120).optional(),
@@ -198,6 +216,10 @@ export interface ExpenseDto {
   type: TransactionType;
   category: ExpenseCategory;
   date: string;
+  paymentMethod?: PaymentMethod;
+  purchaseDate?: string | null;
+  billingMonth?: string | null;
+  cardName?: string | null;
   scope: RecordScope;
   rawSource: string | null;
   userId: string;
@@ -631,6 +653,8 @@ export interface ParsedWhatsAppResultDto {
     title: string;
     amount?: number;
     transactionType?: TransactionType;
+    paymentMethod?: PaymentMethod;
+    cardName?: string;
     category?: ExpenseCategory;
     scope: RecordScope;
     dueDate?: string;
@@ -720,6 +744,7 @@ export interface ImportPreviewRowDto {
   paidByName?: string | null;
   installmentNumber?: number | null;
   totalInstallments?: number | null;
+  projectedPastInstallments?: number;
   projectedFutureInstallments?: number;
   status: 'VALID' | 'WARNING' | 'ERROR';
   errors: string[];
@@ -747,6 +772,8 @@ export interface ImportExpensesPreviewResponseDto {
     totalExpenseAmount: number;
     totalIncomeAmount: number;
     projectedInstallmentsCount?: number;
+    projectedPastCount?: number;
+    projectedFutureCount?: number;
   };
 }
 
@@ -768,7 +795,12 @@ export type CommitImportExpenseItemDto = z.infer<typeof CommitImportExpenseItemD
 export const CommitExpensesImportDtoSchema = z
   .object({
     source: z.enum(['excel_import', 'csv_import', 'google_sheets_import']),
+    isCreditCardBill: z.boolean().optional().default(false),
+    billingMonth: BillingMonthSchema.optional().nullable(),
+    cardName: CardNameSchema.optional().nullable(),
     propagateInstallments: z.boolean().optional().default(true),
+    propagatePastInstallments: z.boolean().optional(),
+    propagateFutureInstallments: z.boolean().optional(),
     items: z.array(CommitImportExpenseItemDtoSchema).min(1, 'Selecione ao menos 1 lançamento').max(1000),
   })
   .strict();
@@ -780,4 +812,65 @@ export interface CommitExpensesImportResponseDto {
   privateCount: number;
   skippedCount: number;
   projectedInstallmentsCount?: number;
+  projectedPastCount?: number;
+  projectedFutureCount?: number;
+}
+
+// -----------------------------------------------------------------------------
+// Credit Card Billing & Installment Date Helpers (Pure, Zero DI)
+// -----------------------------------------------------------------------------
+export function calculateInstallmentDate(baseDate: Date, installmentIndex: number): Date {
+  const baseYear = baseDate.getUTCFullYear();
+  const baseMonth = baseDate.getUTCMonth();
+  const baseDay = baseDate.getUTCDate();
+  const totalMonths = baseMonth + installmentIndex;
+  const targetYear = baseYear + Math.floor(totalMonths / 12);
+  const targetMonth = ((totalMonths % 12) + 12) % 12;
+  const daysInTargetMonth = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+  const targetDay = Math.min(baseDay, daysInTargetMonth);
+  return new Date(Date.UTC(targetYear, targetMonth, targetDay, 12, 0, 0, 0));
+}
+
+export function formatYearMonth(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+export function resolveBillingDate(
+  purchaseDate: Date,
+  billingMonth?: string | null,
+): { date: Date; billingMonth: string } {
+  const normalizedPurchase = new Date(
+    Date.UTC(
+      purchaseDate.getUTCFullYear(),
+      purchaseDate.getUTCMonth(),
+      purchaseDate.getUTCDate(),
+      12,
+      0,
+      0,
+      0,
+    ),
+  );
+
+  if (billingMonth) {
+    const match = billingMonth.match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+    if (!match) {
+      throw new Error('Mês da fatura deve estar no formato YYYY-MM');
+    }
+    const targetYear = Number(match[1]);
+    const targetMonth = Number(match[2]) - 1;
+    const daysInMonth = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+    const targetDay = Math.min(normalizedPurchase.getUTCDate(), daysInMonth);
+    return {
+      date: new Date(Date.UTC(targetYear, targetMonth, targetDay, 12, 0, 0, 0)),
+      billingMonth,
+    };
+  }
+
+  const nextMonthDate = calculateInstallmentDate(normalizedPurchase, 1);
+  return {
+    date: nextMonthDate,
+    billingMonth: formatYearMonth(nextMonthDate),
+  };
 }

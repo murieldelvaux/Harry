@@ -4,7 +4,7 @@ import axios from 'axios';
 import { PrismaService } from '../../database/prisma.service';
 import { AiParserService } from '../ai-parser/ai-parser.service';
 import { RealtimeService } from '../../common/realtime/realtime.service';
-import { AIIntent, RecordScope, TransactionType, ExpenseCategory, ParsedWhatsAppResultDto } from '../../../../packages/shared/src';
+import { AIIntent, RecordScope, TransactionType, ExpenseCategory, PaymentMethod, ParsedWhatsAppResultDto, resolveBillingDate } from '../../../../packages/shared/src';
 
 export interface WhatsAppSendResult {
   delivered: boolean;
@@ -193,6 +193,17 @@ export class WhatsappService {
       if (parsed.intent === AIIntent.CREATE_EXPENSE && parsed.data.amount) {
         const transactionType = parsed.data.transactionType || TransactionType.EXPENSE;
         const isIncome = transactionType === TransactionType.INCOME;
+        const isCreditCard = !isIncome && parsed.data.paymentMethod === PaymentMethod.CREDIT_CARD;
+        const now = new Date();
+        const purchaseDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12, 0, 0));
+        const safeCardName =
+          isCreditCard &&
+          parsed.data.cardName &&
+          parsed.data.cardName.trim() &&
+          !/(?:\d[\s-]?){13,19}/.test(parsed.data.cardName)
+            ? parsed.data.cardName.trim().slice(0, 40)
+            : null;
+        const resolvedBilling = isCreditCard ? resolveBillingDate(purchaseDate) : null;
 
         const expense = await this.prisma.expense.create({
           data: {
@@ -201,6 +212,11 @@ export class WhatsappService {
             type: transactionType,
             category: parsed.data.category || ExpenseCategory.OTHER,
             scope: isShared ? RecordScope.SHARED : RecordScope.PRIVATE,
+            paymentMethod: isCreditCard ? PaymentMethod.CREDIT_CARD : PaymentMethod.STANDARD,
+            date: resolvedBilling ? resolvedBilling.date : now,
+            purchaseDate: isCreditCard ? purchaseDate : null,
+            billingMonth: resolvedBilling ? resolvedBilling.billingMonth : null,
+            cardName: safeCardName,
             rawSource: mediaSourceLabel ? `whatsapp_${messageType}` : 'whatsapp_message',
             userId: user.id,
             paidByUserId: user.id,
@@ -217,6 +233,9 @@ export class WhatsappService {
 
         const formattedAmount = Number(expense.amount).toFixed(2).replace('.', ',');
         const sourceNotice = mediaSourceLabel ? ` (${mediaSourceLabel})` : '';
+        const cardLine = isCreditCard && resolvedBilling
+          ? `\n💳 *Pagamento:* Cartão${safeCardName ? ` (${safeCardName})` : ''}\n📅 *Fatura:* ${resolvedBilling.billingMonth.split('-').reverse().join('/')}`
+          : '';
 
         if (isIncome) {
           await this.sendWhatsAppMessage(replyToPhone,
@@ -224,7 +243,7 @@ export class WhatsappService {
           );
         } else {
           await this.sendWhatsAppMessage(replyToPhone,
-            `✅ *Gasto Registrado!* (Saída) 🔴${sourceNotice}\n\n📝 *Nome:* ${expense.description}\n💰 *Valor:* - R$ ${formattedAmount}\n🏷️ *Escopo:* ${scopeLabel}\n\nJá sincronizado no seu app Harry! 📲`,
+            `✅ *Gasto Registrado!* (Saída) 🔴${sourceNotice}\n\n📝 *Nome:* ${expense.description}\n💰 *Valor:* - R$ ${formattedAmount}${cardLine}\n🏷️ *Escopo:* ${scopeLabel}\n\nJá sincronizado no seu app Harry! 📲`,
           );
         }
       } else if (parsed.intent === AIIntent.CREATE_GOAL && parsed.data.amount) {

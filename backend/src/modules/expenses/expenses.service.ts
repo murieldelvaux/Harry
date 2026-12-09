@@ -19,7 +19,10 @@ import {
   UpdateExpenseDto,
   RecordScope,
   TransactionType,
+  PaymentMethod,
   ExpenseCategory,
+  BillingMonthSchema,
+  CardNameSchema,
   NotificationType,
   SettlementStatus,
   CreateSettlementDto,
@@ -30,22 +33,40 @@ import {
   CommitExpensesImportDto,
   CommitExpensesImportDtoSchema,
   CommitExpensesImportResponseDto,
+  calculateInstallmentDate,
+  formatYearMonth,
+  resolveBillingDate,
 } from '../../../../packages/shared/src';
 
-/**
- * Calcula a data de uma parcela de forma determinística em UTC ao meio-dia (12:00:00.000Z),
- * garantindo imunidade a fusos horários locais e ajuste exato aos dias válidos do mês alvo.
- */
-export function calculateInstallmentDate(baseDate: Date, installmentIndex: number): Date {
-  const baseYear = baseDate.getUTCFullYear();
-  const baseMonth = baseDate.getUTCMonth();
-  const baseDay = baseDate.getUTCDate();
-  const totalMonths = baseMonth + installmentIndex;
-  const targetYear = baseYear + Math.floor(totalMonths / 12);
-  const targetMonth = totalMonths % 12;
-  const daysInTargetMonth = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
-  const targetDay = Math.min(baseDay, daysInTargetMonth);
-  return new Date(Date.UTC(targetYear, targetMonth, targetDay, 12, 0, 0, 0));
+export { calculateInstallmentDate, formatYearMonth, resolveBillingDate };
+
+function sanitizeAndValidateCardInputs(
+  billingMonth?: string | null,
+  cardName?: string | null,
+): { billingMonth?: string; cardName?: string | null } {
+  if (billingMonth !== undefined && billingMonth !== null && billingMonth !== '') {
+    const parsedMonth = BillingMonthSchema.safeParse(billingMonth);
+    if (!parsedMonth.success) {
+      throw new BadRequestException(parsedMonth.error.issues[0]?.message || 'Mês da fatura inválido.');
+    }
+  }
+  let cleanCardName: string | null | undefined = cardName;
+  if (cardName !== undefined && cardName !== null) {
+    const trimmed = cardName.trim();
+    if (trimmed === '') {
+      cleanCardName = null;
+    } else {
+      const parsedCard = CardNameSchema.safeParse(trimmed);
+      if (!parsedCard.success) {
+        throw new BadRequestException(parsedCard.error.issues[0]?.message || 'Nome do cartão inválido.');
+      }
+      cleanCardName = parsedCard.data;
+    }
+  }
+  return {
+    billingMonth: billingMonth || undefined,
+    cardName: cleanCardName,
+  };
 }
 
 @Injectable()
@@ -59,6 +80,11 @@ export class ExpensesService {
   ) {}
 
   async create(userId: string, dto: CreateExpenseDto) {
+    const { cardName: cleanCardName } = sanitizeAndValidateCardInputs(
+      dto.billingMonth,
+      dto.cardName,
+    );
+
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, name: true, householdId: true },
@@ -74,6 +100,32 @@ export class ExpensesService {
         ? dto.paidByUserId
         : userId;
 
+    const effectiveType = dto.type || TransactionType.EXPENSE;
+    const isCreditCard =
+      dto.paymentMethod === PaymentMethod.CREDIT_CARD &&
+      effectiveType !== TransactionType.INCOME;
+
+    const rawPurchaseDate = dto.purchaseDate
+      ? new Date(dto.purchaseDate)
+      : dto.date
+        ? new Date(dto.date)
+        : new Date();
+    const normalizedPurchaseDate = new Date(
+      Date.UTC(
+        rawPurchaseDate.getUTCFullYear(),
+        rawPurchaseDate.getUTCMonth(),
+        rawPurchaseDate.getUTCDate(),
+        12,
+        0,
+        0,
+        0,
+      ),
+    );
+
+    const billingInfo = isCreditCard
+      ? resolveBillingDate(normalizedPurchaseDate, dto.billingMonth)
+      : null;
+
     const isInstallment = dto.totalInstallments && dto.totalInstallments > 1;
 
     if (isInstallment) {
@@ -82,7 +134,11 @@ export class ExpensesService {
       const baseInstallmentAmount = Math.floor((totalAmount / N) * 100) / 100;
       const remainder = Math.round((totalAmount - (baseInstallmentAmount * N)) * 100) / 100;
       const installmentGroupId = randomUUID();
-      const baseDate = dto.date ? new Date(dto.date) : new Date();
+      const baseDate = isCreditCard
+        ? billingInfo!.date
+        : dto.date
+          ? new Date(dto.date)
+          : new Date();
 
       const createdExpenses = [];
 
@@ -98,10 +154,14 @@ export class ExpensesService {
           data: {
             description: currentDesc,
             amount: currentAmount,
-            type: (dto.type as any) || TransactionType.EXPENSE,
+            type: effectiveType as any,
             category: (dto.category as any) || ExpenseCategory.OTHER,
             scope: (dto.scope as any) || RecordScope.PRIVATE,
             date: instDate,
+            paymentMethod: isCreditCard ? PaymentMethod.CREDIT_CARD : PaymentMethod.STANDARD,
+            purchaseDate: isCreditCard ? normalizedPurchaseDate : null,
+            billingMonth: isCreditCard ? formatYearMonth(instDate) : null,
+            cardName: isCreditCard ? (cleanCardName ?? null) : null,
             rawSource: dto.rawSource || 'manual_app',
             userId,
             paidByUserId: effectivePaidByUserId,
@@ -160,10 +220,18 @@ export class ExpensesService {
       data: {
         description: dto.description,
         amount: dto.amount,
-        type: (dto.type as any) || TransactionType.EXPENSE,
+        type: effectiveType as any,
         category: (dto.category as any) || ExpenseCategory.OTHER,
         scope: (dto.scope as any) || RecordScope.PRIVATE,
-        date: dto.date ? new Date(dto.date) : new Date(),
+        date: isCreditCard
+          ? billingInfo!.date
+          : dto.date
+            ? new Date(dto.date)
+            : new Date(),
+        paymentMethod: isCreditCard ? PaymentMethod.CREDIT_CARD : PaymentMethod.STANDARD,
+        purchaseDate: isCreditCard ? normalizedPurchaseDate : null,
+        billingMonth: isCreditCard ? billingInfo!.billingMonth : null,
+        cardName: isCreditCard ? (cleanCardName ?? null) : null,
         rawSource: dto.rawSource || 'manual_app',
         userId,
         paidByUserId: effectivePaidByUserId,
@@ -952,6 +1020,53 @@ export class ExpensesService {
       householdId = existing.householdId;
     }
 
+    const { cardName: cleanCardName } = sanitizeAndValidateCardInputs(
+      dto.billingMonth,
+      dto.cardName,
+    );
+    const effectiveType = dto.type !== undefined ? dto.type : existing.type;
+    const effectivePaymentMethod =
+      effectiveType === TransactionType.INCOME
+        ? PaymentMethod.STANDARD
+        : dto.paymentMethod !== undefined
+          ? dto.paymentMethod
+          : (existing as any).paymentMethod || PaymentMethod.STANDARD;
+    const isCreditCard = effectivePaymentMethod === PaymentMethod.CREDIT_CARD;
+
+    let creditCardData: Record<string, any> = {};
+    if (isCreditCard) {
+      const purchaseDateSrc = dto.purchaseDate
+        ? new Date(dto.purchaseDate)
+        : (existing as any).purchaseDate
+          ? new Date((existing as any).purchaseDate)
+          : dto.date && (existing as any).paymentMethod !== PaymentMethod.CREDIT_CARD
+            ? new Date(dto.date)
+            : new Date(existing.date);
+
+      const resolvedBilling = resolveBillingDate(
+        purchaseDateSrc,
+        dto.billingMonth ??
+          ((existing as any).paymentMethod === PaymentMethod.CREDIT_CARD
+            ? (existing as any).billingMonth
+            : undefined),
+      );
+
+      creditCardData = {
+        paymentMethod: PaymentMethod.CREDIT_CARD,
+        purchaseDate: purchaseDateSrc,
+        billingMonth: resolvedBilling.billingMonth,
+        date: resolvedBilling.date,
+        ...(dto.cardName !== undefined && { cardName: cleanCardName ?? null }),
+      };
+    } else if (dto.paymentMethod === PaymentMethod.STANDARD || effectiveType === TransactionType.INCOME) {
+      creditCardData = {
+        paymentMethod: PaymentMethod.STANDARD,
+        purchaseDate: null,
+        billingMonth: null,
+        cardName: null,
+      };
+    }
+
     // Se o usuário está convertendo ou alterando o parcelamento
     if (dto.totalInstallments && dto.totalInstallments > 1) {
       const N = dto.totalInstallments;
@@ -963,7 +1078,9 @@ export class ExpensesService {
       const baseDesc = rawDesc.replace(/\s*\(\d+\/\d+\)$/, '').trim();
 
       let baseDate: Date;
-      if (dto.date) {
+      if (isCreditCard && creditCardData.date) {
+        baseDate = creditCardData.date;
+      } else if (dto.date) {
         baseDate = new Date(dto.date);
       } else if (existing.installmentGroupId && existing.installmentNumber && existing.installmentNumber > 1) {
         const firstSibling = await this.prisma.expense.findFirst({
@@ -979,7 +1096,6 @@ export class ExpensesService {
 
       const effectivePaidByUserId = dto.paidByUserId !== undefined ? dto.paidByUserId : existing.paidByUserId;
       const effectiveScope = dto.scope !== undefined ? dto.scope : existing.scope;
-      const effectiveType = dto.type !== undefined ? dto.type : existing.type;
       const effectiveCategory = dto.category !== undefined ? dto.category : existing.category;
 
       if (existing.installmentGroupId) {
@@ -993,6 +1109,7 @@ export class ExpensesService {
 
       const installmentGroupId = existing.installmentGroupId || randomUUID();
       const firstInstallmentAmount = baseInstallmentAmount + remainder;
+      const firstInstDate = calculateInstallmentDate(baseDate, 0);
 
       const updated = await this.prisma.expense.update({
         where: { id },
@@ -1004,7 +1121,13 @@ export class ExpensesService {
           scope: (effectiveScope as any) || RecordScope.PRIVATE,
           paidByUserId: effectivePaidByUserId,
           householdId,
-          date: calculateInstallmentDate(baseDate, 0),
+          date: firstInstDate,
+          paymentMethod: isCreditCard ? PaymentMethod.CREDIT_CARD : PaymentMethod.STANDARD,
+          purchaseDate: isCreditCard ? creditCardData.purchaseDate : null,
+          billingMonth: isCreditCard ? formatYearMonth(firstInstDate) : null,
+          ...(dto.cardName !== undefined
+            ? { cardName: isCreditCard ? (cleanCardName ?? null) : null }
+            : {}),
           installmentGroupId,
           installmentNumber: 1,
           totalInstallments: N,
@@ -1026,6 +1149,10 @@ export class ExpensesService {
             category: (effectiveCategory as any) || ExpenseCategory.OTHER,
             scope: (effectiveScope as any) || RecordScope.PRIVATE,
             date: instDate,
+            paymentMethod: isCreditCard ? PaymentMethod.CREDIT_CARD : PaymentMethod.STANDARD,
+            purchaseDate: isCreditCard ? creditCardData.purchaseDate : null,
+            billingMonth: isCreditCard ? formatYearMonth(instDate) : null,
+            cardName: isCreditCard ? (cleanCardName ?? (existing as any).cardName ?? null) : null,
             rawSource: 'manual_app',
             userId,
             paidByUserId: effectivePaidByUserId,
@@ -1080,7 +1207,8 @@ export class ExpensesService {
           ...(dto.scope !== undefined && { scope: dto.scope as any }),
           ...(dto.paidByUserId !== undefined && { paidByUserId: dto.paidByUserId }),
           ...(householdId !== undefined && { householdId }),
-          ...(dto.date !== undefined && { date: new Date(dto.date) }),
+          ...(dto.date !== undefined && !isCreditCard && { date: new Date(dto.date) }),
+          ...creditCardData,
           installmentGroupId: null,
           installmentNumber: null,
           totalInstallments: null,
@@ -1111,7 +1239,8 @@ export class ExpensesService {
         ...(dto.scope !== undefined && { scope: dto.scope as any }),
         ...(dto.paidByUserId !== undefined && { paidByUserId: dto.paidByUserId }),
         ...(householdId !== undefined && { householdId }),
-        ...(dto.date !== undefined && { date: new Date(dto.date) }),
+        ...(dto.date !== undefined && !isCreditCard && { date: new Date(dto.date) }),
+        ...creditCardData,
       },
       include: {
         user: { select: { id: true, name: true } },
@@ -1240,6 +1369,10 @@ export class ExpensesService {
         type: exp.type,
         category: exp.category,
         date: exp.date,
+        paymentMethod: (exp as any).paymentMethod || PaymentMethod.STANDARD,
+        purchaseDate: (exp as any).purchaseDate || null,
+        billingMonth: (exp as any).billingMonth || null,
+        cardName: (exp as any).cardName || null,
         scope: exp.scope,
         paidByName: exp.paidBy?.name || exp.user?.name || null,
         authorName: exp.user?.name || null,
@@ -1386,7 +1519,21 @@ export class ExpensesService {
     const allowedMemberIds = new Set(householdMembers.map((m) => m.id));
     allowedMemberIds.add(userId);
 
-    const shouldPropagate = dto.propagateInstallments !== false;
+    const isCreditCardBill = Boolean(dto.isCreditCardBill);
+    const { billingMonth: billMonthParam, cardName: billCardName } = sanitizeAndValidateCardInputs(
+      dto.billingMonth ?? undefined,
+      dto.cardName ?? undefined,
+    );
+
+    const shouldPropagateFuture =
+      dto.propagateFutureInstallments !== undefined
+        ? dto.propagateFutureInstallments
+        : dto.propagateInstallments !== false;
+    const shouldPropagatePast =
+      dto.propagatePastInstallments !== undefined
+        ? dto.propagatePastInstallments
+        : dto.propagateInstallments !== false;
+
     const groupIdsByPurchase = new Map<string, string>();
     const normalizeGroupKey = (desc: string) =>
       desc
@@ -1397,23 +1544,35 @@ export class ExpensesService {
         .trim();
 
     const buildInstallmentSig = (isoDate: string, amount: number, desc: string) => {
-      const day = isoDate.slice(0, 10);
+      const monthKey = isoDate.slice(0, 7); // competência YYYY-MM
       const val = Number(amount).toFixed(2);
       const parsedInst = parseInstallmentInfo(desc);
       if (parsedInst) {
-        return `${day}|${val}|${normalizeGroupKey(parsedInst.baseDescription)}|${parsedInst.installmentNumber}/${parsedInst.totalInstallments}`;
+        return `${monthKey}|${val}|${normalizeGroupKey(parsedInst.baseDescription)}|${parsedInst.installmentNumber}/${parsedInst.totalInstallments}`;
       }
-      return `${day}|${val}|${normalizeGroupKey(desc)}`;
+      return `${isoDate.slice(0, 10)}|${val}|${normalizeGroupKey(desc)}`;
     };
 
     const batchPurchaseInstallments = new Set<string>();
     const batchSigs = new Set<string>();
 
     const preparedItems = dto.items.map((item) => {
-      const parsedDate = new Date(item.date);
-      if (isNaN(parsedDate.getTime())) {
+      const rawPurchaseDate = new Date(item.date);
+      if (isNaN(rawPurchaseDate.getTime())) {
         throw new BadRequestException(`Data inválida no lançamento "${item.description}".`);
       }
+
+      const normalizedPurchaseDate = new Date(
+        Date.UTC(
+          rawPurchaseDate.getUTCFullYear(),
+          rawPurchaseDate.getUTCMonth(),
+          rawPurchaseDate.getUTCDate(),
+          12,
+          0,
+          0,
+          0,
+        ),
+      );
 
       const effectiveScope =
         item.scope === RecordScope.SHARED && user.householdId
@@ -1430,6 +1589,12 @@ export class ExpensesService {
 
       const cleanDesc = item.description.trim();
       const amount = Number(item.amount.toFixed(2));
+      const isCreditCardItem = isCreditCardBill && item.type === TransactionType.EXPENSE;
+      const billingInfo = isCreditCardItem
+        ? resolveBillingDate(normalizedPurchaseDate, billMonthParam)
+        : null;
+      const effectiveCompetenceDate = isCreditCardItem ? billingInfo!.date : normalizedPurchaseDate;
+
       const parsedInst =
         item.type === TransactionType.EXPENSE ? parseInstallmentInfo(cleanDesc) : null;
       const installmentNumber =
@@ -1453,7 +1618,7 @@ export class ExpensesService {
         batchPurchaseInstallments.add(`${purchaseKey}|${installmentNumber}`);
       }
 
-      batchSigs.add(buildInstallmentSig(parsedDate.toISOString(), amount, cleanDesc));
+      batchSigs.add(buildInstallmentSig(effectiveCompetenceDate.toISOString(), amount, cleanDesc));
 
       return {
         description: cleanDesc,
@@ -1461,7 +1626,11 @@ export class ExpensesService {
         type: item.type,
         category: item.category,
         scope: effectiveScope,
-        date: parsedDate,
+        date: effectiveCompetenceDate,
+        paymentMethod: isCreditCardItem ? PaymentMethod.CREDIT_CARD : PaymentMethod.STANDARD,
+        purchaseDate: isCreditCardItem ? normalizedPurchaseDate : null,
+        billingMonth: isCreditCardItem ? billingInfo!.billingMonth : null,
+        cardName: isCreditCardItem ? (billCardName ?? null) : null,
         rawSource: dto.source,
         userId,
         paidByUserId: effectivePaidBy,
@@ -1481,6 +1650,10 @@ export class ExpensesService {
       category: ExpenseCategory;
       scope: RecordScope;
       date: Date;
+      paymentMethod: PaymentMethod;
+      purchaseDate: Date | null;
+      billingMonth: string | null;
+      cardName: string | null;
       rawSource: string;
       userId: string;
       paidByUserId: string;
@@ -1488,6 +1661,7 @@ export class ExpensesService {
       installmentGroupId: string | null;
       installmentNumber: number | null;
       totalInstallments: number | null;
+      direction?: 'PAST' | 'FUTURE';
     }
 
     const originalRecords: CommitExpenseInsertRow[] = preparedItems.map((p) => ({
@@ -1497,6 +1671,10 @@ export class ExpensesService {
       category: p.category,
       scope: p.scope,
       date: p.date,
+      paymentMethod: p.paymentMethod,
+      purchaseDate: p.purchaseDate,
+      billingMonth: p.billingMonth,
+      cardName: p.cardName,
       rawSource: p.rawSource,
       userId: p.userId,
       paidByUserId: p.paidByUserId,
@@ -1506,127 +1684,169 @@ export class ExpensesService {
       totalInstallments: p.totalInstallments,
     }));
 
-    const futureCandidates: CommitExpenseInsertRow[] = [];
-    if (shouldPropagate) {
-      const seenFutureKeys = new Set<string>();
-      for (const p of preparedItems) {
-        if (
-          p.type !== TransactionType.EXPENSE ||
-          !p.installmentNumber ||
-          !p.totalInstallments ||
-          p.installmentNumber >= p.totalInstallments ||
-          !p.purchaseKey
-        ) {
-          continue;
-        }
+    const projectedCandidates: CommitExpenseInsertRow[] = [];
+    const seenProjectedKeys = new Set<string>();
 
-        for (let nextNum = p.installmentNumber + 1; nextNum <= p.totalInstallments; nextNum++) {
-          const batchKey = `${p.purchaseKey}|${nextNum}`;
-          if (batchPurchaseInstallments.has(batchKey) || seenFutureKeys.has(batchKey)) {
-            continue;
-          }
-
-          const nextDate = calculateInstallmentDate(p.date, nextNum - p.installmentNumber);
-          const nextDesc = formatInstallmentDescription(
-            p.description,
-            nextNum,
-            p.totalInstallments,
-            p.padWidth,
-          );
-          const nextSig = buildInstallmentSig(nextDate.toISOString(), p.amount, nextDesc);
-          if (batchSigs.has(nextSig)) {
-            continue;
-          }
-
-          seenFutureKeys.add(batchKey);
-          futureCandidates.push({
-            description: nextDesc,
-            amount: p.amount,
-            type: p.type,
-            category: p.category,
-            scope: p.scope,
-            date: nextDate,
-            rawSource: p.rawSource,
-            userId: p.userId,
-            paidByUserId: p.paidByUserId,
-            householdId: p.householdId,
-            installmentGroupId: p.installmentGroupId,
-            installmentNumber: nextNum,
-            totalInstallments: p.totalInstallments,
-          });
-        }
-      }
-    }
-
-    let projectedFutures: CommitExpenseInsertRow[] = futureCandidates;
-    if (futureCandidates.length > 0 && typeof this.prisma.expense?.findMany === 'function') {
-      const timestamps = futureCandidates.map((c) => c.date.getTime());
-      const minDate = new Date(Math.min(...timestamps) - 86400000);
-      const maxDate = new Date(Math.max(...timestamps) + 86400000);
-      const existingScopeWhere = user.householdId
-        ? {
-            OR: [
-              { userId, scope: RecordScope.PRIVATE },
-              { householdId: user.householdId, scope: RecordScope.SHARED },
-            ],
-          }
-        : { userId, scope: RecordScope.PRIVATE };
-
-      const existingFuture = await this.prisma.expense.findMany({
-        where: {
-          ...existingScopeWhere,
-          date: { gte: minDate, lte: maxDate },
-        },
-        select: { date: true, amount: true, description: true },
-      });
-
-      const existingSigSet = new Set(
-        existingFuture.map((row) =>
-          buildInstallmentSig(row.date.toISOString(), Number(row.amount), row.description),
-        ),
-      );
-      projectedFutures = futureCandidates.filter(
-        (cand) => !existingSigSet.has(buildInstallmentSig(cand.date.toISOString(), cand.amount, cand.description)),
-      );
-    }
-
-    const recordsToInsert = [...originalRecords, ...projectedFutures];
-
-    try {
-      await this.prisma.$transaction(
-        async (tx) => {
-          await tx.expense.createMany({
-            data: recordsToInsert.map((data) => ({
-              description: data.description,
-              amount: data.amount,
-              type: data.type as any,
-              category: data.category as any,
-              scope: data.scope as any,
-              date: data.date,
-              rawSource: data.rawSource,
-              userId: data.userId,
-              paidByUserId: data.paidByUserId,
-              householdId: data.householdId,
-              installmentGroupId: data.installmentGroupId,
-              installmentNumber: data.installmentNumber,
-              totalInstallments: data.totalInstallments,
-            })),
-          });
-        },
-        { maxWait: 10000, timeout: 30000 },
-      );
-    } catch (err: any) {
+    for (const p of preparedItems) {
       if (
-        err instanceof BadRequestException ||
-        err instanceof ForbiddenException ||
-        err instanceof NotFoundException
+        p.type !== TransactionType.EXPENSE ||
+        !p.installmentNumber ||
+        !p.totalInstallments ||
+        !p.purchaseKey
       ) {
-        throw err;
+        continue;
       }
-      this.logger.error(`Erro ao persistir importação em lote para usuário ${userId}: ${err?.message}`);
-      throw new InternalServerErrorException(
-        'Não foi possível salvar os lançamentos importados. Tente novamente.',
-      );
+
+      const addCandidate = (targetNum: number, direction: 'PAST' | 'FUTURE') => {
+        const batchKey = `${p.purchaseKey}|${targetNum}`;
+        if (batchPurchaseInstallments.has(batchKey) || seenProjectedKeys.has(batchKey)) {
+          return;
+        }
+        const offset = targetNum - p.installmentNumber!;
+        const targetDate = calculateInstallmentDate(p.date, offset);
+        const targetDesc = formatInstallmentDescription(
+          p.description,
+          targetNum,
+          p.totalInstallments!,
+          p.padWidth,
+        );
+        const targetSig = buildInstallmentSig(targetDate.toISOString(), p.amount, targetDesc);
+        if (batchSigs.has(targetSig)) {
+          return;
+        }
+        seenProjectedKeys.add(batchKey);
+        projectedCandidates.push({
+          description: targetDesc,
+          amount: p.amount,
+          type: p.type,
+          category: p.category,
+          scope: p.scope,
+          date: targetDate,
+          paymentMethod: p.paymentMethod,
+          purchaseDate: p.purchaseDate,
+          billingMonth: p.paymentMethod === PaymentMethod.CREDIT_CARD ? formatYearMonth(targetDate) : null,
+          cardName: p.cardName,
+          rawSource: p.rawSource,
+          userId: p.userId,
+          paidByUserId: p.paidByUserId,
+          householdId: p.householdId,
+          installmentGroupId: p.installmentGroupId,
+          installmentNumber: targetNum,
+          totalInstallments: p.totalInstallments,
+          direction,
+        });
+      };
+
+      if (shouldPropagatePast && p.installmentNumber > 1) {
+        for (let prevNum = 1; prevNum < p.installmentNumber; prevNum++) {
+          addCandidate(prevNum, 'PAST');
+        }
+      }
+
+      if (shouldPropagateFuture && p.installmentNumber < p.totalInstallments) {
+        for (let nextNum = p.installmentNumber + 1; nextNum <= p.totalInstallments; nextNum++) {
+          addCandidate(nextNum, 'FUTURE');
+        }
+      }
+    }
+
+    let finalOriginals = originalRecords;
+    let finalProjected = projectedCandidates;
+    let skippedCount = 0;
+
+    const hasOriginalInstallments = originalRecords.some((r) => r.installmentNumber != null);
+    if (
+      (projectedCandidates.length > 0 || hasOriginalInstallments) &&
+      typeof this.prisma.expense?.findMany === 'function'
+    ) {
+      const allDates = [...originalRecords, ...projectedCandidates].map((c) => c.date.getTime());
+      if (allDates.length > 0) {
+        const minDate = new Date(Math.min(...allDates) - 86400000);
+        const maxDate = new Date(Math.max(...allDates) + 86400000);
+        const existingScopeWhere = user.householdId
+          ? {
+              OR: [
+                { userId, scope: RecordScope.PRIVATE },
+                { householdId: user.householdId, scope: RecordScope.SHARED },
+              ],
+            }
+          : { userId, scope: RecordScope.PRIVATE };
+
+        const existingRows = await this.prisma.expense.findMany({
+          where: {
+            ...existingScopeWhere,
+            date: { gte: minDate, lte: maxDate },
+          },
+          select: { date: true, amount: true, description: true },
+        });
+
+        const existingSigSet = new Set(
+          existingRows.map((row) =>
+            buildInstallmentSig(row.date.toISOString(), Number(row.amount), row.description),
+          ),
+        );
+
+        finalOriginals = originalRecords.filter((orig) => {
+          if (orig.installmentNumber == null) return true;
+          return !existingSigSet.has(
+            buildInstallmentSig(orig.date.toISOString(), orig.amount, orig.description),
+          );
+        });
+        finalProjected = projectedCandidates.filter(
+          (cand) => !existingSigSet.has(buildInstallmentSig(cand.date.toISOString(), cand.amount, cand.description)),
+        );
+        skippedCount =
+          originalRecords.length -
+          finalOriginals.length +
+          (projectedCandidates.length - finalProjected.length);
+      }
+    }
+
+    const projectedPastCount = finalProjected.filter((c) => c.direction === 'PAST').length;
+    const projectedFutureCount = finalProjected.filter((c) => c.direction === 'FUTURE').length;
+    const recordsToInsert = [...finalOriginals, ...finalProjected];
+
+    if (recordsToInsert.length > 0) {
+      try {
+        await this.prisma.$transaction(
+          async (tx) => {
+            await tx.expense.createMany({
+              data: recordsToInsert.map((data) => ({
+                description: data.description,
+                amount: data.amount,
+                type: data.type as any,
+                category: data.category as any,
+                scope: data.scope as any,
+                date: data.date,
+                paymentMethod: data.paymentMethod as any,
+                purchaseDate: data.purchaseDate,
+                billingMonth: data.billingMonth,
+                cardName: data.cardName,
+                rawSource: data.rawSource,
+                userId: data.userId,
+                paidByUserId: data.paidByUserId,
+                householdId: data.householdId,
+                installmentGroupId: data.installmentGroupId,
+                installmentNumber: data.installmentNumber,
+                totalInstallments: data.totalInstallments,
+              })),
+            });
+          },
+          { maxWait: 10000, timeout: 30000 },
+        );
+      } catch (err: any) {
+        if (
+          err instanceof BadRequestException ||
+          err instanceof ForbiddenException ||
+          err instanceof NotFoundException
+        ) {
+          throw err;
+        }
+        this.logger.error(`Erro ao persistir importação em lote para usuário ${userId}: ${err?.message}`);
+        throw new InternalServerErrorException(
+          'Não foi possível salvar os lançamentos importados. Tente novamente.',
+        );
+      }
     }
 
     let sharedCount = 0;
@@ -1670,7 +1890,8 @@ export class ExpensesService {
           source: dto.source,
           sharedCount,
           sharedTotalAmount,
-          projectedInstallmentsCount: projectedFutures.length,
+          projectedPastCount,
+          projectedFutureCount,
         },
       });
     }
@@ -1679,8 +1900,10 @@ export class ExpensesService {
       createdCount: recordsToInsert.length,
       sharedCount,
       privateCount,
-      skippedCount: 0,
-      projectedInstallmentsCount: projectedFutures.length,
+      skippedCount,
+      projectedInstallmentsCount: projectedFutureCount,
+      projectedPastCount,
+      projectedFutureCount,
     };
   }
 
@@ -1698,6 +1921,10 @@ export class ExpensesService {
       type: exp.type || TransactionType.EXPENSE,
       category: exp.category,
       date: exp.date.toISOString(),
+      paymentMethod: exp.paymentMethod || PaymentMethod.STANDARD,
+      purchaseDate: exp.purchaseDate ? exp.purchaseDate.toISOString() : null,
+      billingMonth: exp.billingMonth || null,
+      cardName: exp.cardName || null,
       scope: exp.scope,
       rawSource: exp.rawSource,
       userId: exp.userId,

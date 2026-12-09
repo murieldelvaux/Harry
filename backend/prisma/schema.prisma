@@ -18,6 +18,11 @@ enum TransactionType {
   INCOME
 }
 
+enum PaymentMethod {
+  STANDARD
+  CREDIT_CARD
+}
+
 enum ExpenseCategory {
   HOUSING
   FOOD_MARKET
@@ -182,8 +187,15 @@ model Expense {
   installmentNumber  Int?
   totalInstallments  Int?
 
+  paymentMethod      PaymentMethod   @default(STANDARD)
+  purchaseDate       DateTime?
+  billingMonth       String?
+  cardName           String?
+
   @@index([userId, scope])
+  @@index([userId, paymentMethod, date])
   @@index([householdId, scope])
+  @@index([householdId, billingMonth])
   @@index([paidByUserId])
   @@index([settlementId])
   @@index([date])

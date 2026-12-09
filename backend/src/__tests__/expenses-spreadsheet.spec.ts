@@ -599,6 +599,7 @@ describe('ExpensesService — Privacy Isolation & Transactional Import Commit', 
     const res = await svc.commitImportedExpenses('user-a', {
       source: 'excel_import',
       propagateInstallments: true,
+      propagatePastInstallments: false,
       items: [
         {
           description: 'Lojas Edmil (09/10)',

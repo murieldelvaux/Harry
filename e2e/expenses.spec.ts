@@ -250,12 +250,13 @@ test.describe('Financeiro & Lançamentos (Expenses)', () => {
     await expect(page.getByText('Revisar Lançamentos').first()).toBeVisible();
     await expect(page.getByText('Padaria Importada').first()).toBeVisible();
     await expect(page.getByText('Lojas Edmil (09/10)').first()).toBeVisible();
-    await expect(page.getByText(/Parcela 9\/10 • Propagará \+1 parcela/i).first()).toBeVisible();
+    await expect(page.getByText(/Parcela 9\/10 \(\+8 ant\. • \+1 fut\.\)/i).first()).toBeVisible();
     await expect(page.getByText(/Possível duplicata detectada/i).first()).toBeVisible();
     await expect(page.getByText(/Válidos: 2/i).first()).toBeVisible();
 
     await page.getByTestId('confirm-import-btn').click();
     await expect(page.getByTestId('import-result-card')).toBeVisible();
+    await expect(page.getByText(/Parcelas anteriores geradas: 8/i).first()).toBeVisible();
     await expect(page.getByText(/Parcelas futuras projetadas: 1/i).first()).toBeVisible();
     await page.getByTestId('finish-import-btn').click();
 
@@ -282,5 +283,63 @@ test.describe('Financeiro & Lançamentos (Expenses)', () => {
     await page.getByTestId('finish-import-btn').click();
 
     await expect(page.getByText('Farmácia Google Sheets').first()).toBeVisible();
+  });
+
+  test('deve lançar gasto avulso no cartão de crédito para o próximo mês (M + 1) com badge e data da compra', async ({ page }) => {
+    await page.locator("text=+ Novo Lançamento").or(page.locator("text=Novo Lançamento")).first().click();
+
+    await page.locator("input[placeholder*='Supermercado']:visible").fill('Jantar Cartão Nubank');
+    await page.locator("input[placeholder*='0,00']:visible").fill('150.00');
+
+    await page.getByTestId('payment-method-credit-card').click();
+    await expect(page.getByTestId('billing-month-label')).toBeVisible();
+    await page.getByTestId('input-card-name').fill('Nubank');
+
+    await page.getByText('Salvar Gasto').first().click();
+
+    // Não deve aparecer na lista do mês atual (pois entrou na fatura M + 1)
+    await expect(page.getByText('Jantar Cartão Nubank')).toHaveCount(0);
+
+    // Avança para o mês seguinte (M + 1) e valida exibição com badge do cartão e data da compra
+    await page.getByTestId('next-month-btn').click();
+    await expect(page.getByText('Jantar Cartão Nubank').first()).toBeVisible();
+    await expect(page.getByText('💳 Nubank').first()).toBeVisible();
+    await expect(page.getByText(/Compra:/i).first()).toBeVisible();
+  });
+
+  test('deve importar fatura de cartão de crédito com propagação bidirecional (passadas e futuras) entre meses', async ({ page }) => {
+    await page.getByTestId('open-import-modal-btn').click();
+    await page.getByTestId('import-file-input').setInputFiles({
+      name: 'fatura-novembro.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from('Data;Descrição;Valor\n15/11/2026;Lojas Edmil (09/10);120,00'),
+    });
+
+    await expect(page.getByText('Revisar Lançamentos').first()).toBeVisible();
+    await page.getByTestId('toggle-credit-card-bill').click();
+    await expect(page.getByTestId('import-billing-month-label')).toBeVisible();
+    await page.getByTestId('input-import-card-name').fill('Nubank');
+
+    await expect(page.getByTestId('toggle-propagate-past-installments')).toBeVisible();
+    await expect(page.getByTestId('toggle-propagate-future-installments')).toBeVisible();
+
+    await page.getByTestId('confirm-import-btn').click();
+    await expect(page.getByTestId('import-result-card')).toBeVisible();
+    await expect(page.getByText(/Parcelas anteriores geradas: 8/i).first()).toBeVisible();
+    await expect(page.getByText(/Parcelas futuras projetadas: 1/i).first()).toBeVisible();
+    await page.getByTestId('finish-import-btn').click();
+
+    // Parcela 09/10 no mês da fatura com badge Nubank
+    await expect(page.getByText('Lojas Edmil (09/10)').first()).toBeVisible();
+    await expect(page.getByText('💳 Nubank').first()).toBeVisible();
+
+    // Avança 1 mês -> parcela 10/10
+    await page.getByTestId('next-month-btn').click();
+    await expect(page.getByText('Lojas Edmil (10/10)').first()).toBeVisible();
+
+    // Volta 2 meses (para o mês anterior ao pagamento) -> parcela 08/10
+    await page.getByTestId('prev-month-btn').click();
+    await page.getByTestId('prev-month-btn').click();
+    await expect(page.getByText('Lojas Edmil (08/10)').first()).toBeVisible();
   });
 });
