@@ -644,3 +644,131 @@ export interface ParsedWhatsAppResultDto {
     queryPeriod?: 'today' | 'tomorrow' | 'week' | 'specific_date';
   };
 }
+
+// -----------------------------------------------------------------------------
+// Expense Spreadsheet Import / Export DTOs
+// -----------------------------------------------------------------------------
+export type ExportFormat = 'xlsx' | 'csv';
+export type ImportSource = 'excel_import' | 'csv_import' | 'google_sheets_import';
+
+export const ExportExpensesQueryDtoSchema = z
+  .object({
+    format: z.enum(['xlsx', 'csv']).default('xlsx'),
+    month: z.string().regex(/^\d{4}-\d{2}$/, 'Mês deve estar no formato YYYY-MM').optional(),
+    startDate: z.string().optional(),
+    endDate: z.string().optional(),
+    scope: z.enum(['ALL', 'PRIVATE', 'SHARED']).optional(),
+    type: z.enum(['ALL', 'EXPENSE', 'INCOME']).optional(),
+    category: z.nativeEnum(ExpenseCategory).optional(),
+  })
+  .strict();
+export type ExportExpensesQueryDto = z.infer<typeof ExportExpensesQueryDtoSchema>;
+
+export const ExportGoogleSheetsDtoSchema = z
+  .object({
+    title: z.string().trim().min(1).max(120).optional(),
+    month: z.string().regex(/^\d{4}-\d{2}$/, 'Mês deve estar no formato YYYY-MM').optional(),
+    startDate: z.string().optional(),
+    endDate: z.string().optional(),
+    scope: z.enum(['ALL', 'PRIVATE', 'SHARED']).optional(),
+    type: z.enum(['ALL', 'EXPENSE', 'INCOME']).optional(),
+    category: z.nativeEnum(ExpenseCategory).optional(),
+  })
+  .strict();
+export type ExportGoogleSheetsDto = z.infer<typeof ExportGoogleSheetsDtoSchema>;
+
+export interface ExportGoogleSheetsResponseDto {
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  title: string;
+  exportedCount: number;
+}
+
+export const ColumnMappingDtoSchema = z
+  .object({
+    date: z.string().optional(),
+    description: z.string().optional(),
+    amount: z.string().optional(),
+    type: z.string().optional(),
+    category: z.string().optional(),
+    scope: z.string().optional(),
+    paidBy: z.string().optional(),
+  })
+  .strict();
+export type ColumnMappingDto = z.infer<typeof ColumnMappingDtoSchema>;
+
+export const ImportGoogleSheetsPreviewDtoSchema = z
+  .object({
+    spreadsheetUrlOrId: z.string().trim().min(10, 'Informe a URL ou o ID da planilha do Google').max(500),
+    sheetName: z.string().trim().min(1).max(100).optional(),
+    defaultScope: z.nativeEnum(RecordScope).optional(),
+    columnMapping: ColumnMappingDtoSchema.optional(),
+  })
+  .strict();
+export type ImportGoogleSheetsPreviewDto = z.infer<typeof ImportGoogleSheetsPreviewDtoSchema>;
+
+export interface ImportPreviewRowDto {
+  rowNumber: number;
+  date: string | null;
+  description: string;
+  amount: number | null;
+  type: TransactionType;
+  category: ExpenseCategory;
+  scope: RecordScope;
+  paidByUserId?: string | null;
+  paidByName?: string | null;
+  status: 'VALID' | 'WARNING' | 'ERROR';
+  errors: string[];
+  warnings: string[];
+  isDuplicate: boolean;
+  duplicateOfExpenseId?: string | null;
+}
+
+export interface ImportExpensesPreviewResponseDto {
+  source: ImportSource;
+  fileName?: string;
+  spreadsheetId?: string;
+  spreadsheetTitle?: string;
+  selectedSheet: string;
+  availableSheets: string[];
+  availableColumns: string[];
+  detectedMapping: ColumnMappingDto;
+  rows: ImportPreviewRowDto[];
+  summary: {
+    totalRows: number;
+    validCount: number;
+    warningCount: number;
+    errorCount: number;
+    duplicateCount: number;
+    totalExpenseAmount: number;
+    totalIncomeAmount: number;
+  };
+}
+
+export const CommitImportExpenseItemDtoSchema = z
+  .object({
+    description: z.string().trim().min(1, 'Descrição obrigatória').max(200),
+    amount: z.number().positive('O valor deve ser maior que zero').max(99999999.99),
+    type: z.nativeEnum(TransactionType).default(TransactionType.EXPENSE),
+    category: z.nativeEnum(ExpenseCategory).default(ExpenseCategory.OTHER),
+    scope: z.nativeEnum(RecordScope).default(RecordScope.PRIVATE),
+    date: z.string().min(8, 'Data inválida').max(40),
+    paidByUserId: z.string().uuid().optional().nullable(),
+  })
+  .strict();
+export type CommitImportExpenseItemDto = z.infer<typeof CommitImportExpenseItemDtoSchema>;
+
+export const CommitExpensesImportDtoSchema = z
+  .object({
+    source: z.enum(['excel_import', 'csv_import', 'google_sheets_import']),
+    items: z.array(CommitImportExpenseItemDtoSchema).min(1, 'Selecione ao menos 1 lançamento').max(1000),
+  })
+  .strict();
+export type CommitExpensesImportDto = z.infer<typeof CommitExpensesImportDtoSchema>;
+
+export interface CommitExpensesImportResponseDto {
+  createdCount: number;
+  sharedCount: number;
+  privateCount: number;
+  skippedCount: number;
+}

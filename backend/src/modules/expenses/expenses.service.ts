@@ -21,6 +21,9 @@ import {
   SettlementDto,
   ExpenseAnalyticsDto,
   MemberSettlementBreakdownDto,
+  CommitExpensesImportDto,
+  CommitExpensesImportDtoSchema,
+  CommitExpensesImportResponseDto,
 } from '../../../../packages/shared/src';
 
 /**
@@ -1134,6 +1137,358 @@ export class ExpensesService {
 
     await this.prisma.expense.delete({ where: { id } });
     return { success: true };
+  }
+
+  async findExportableExpenses(
+    userId: string,
+    filters?: {
+      month?: string;
+      startDate?: string;
+      endDate?: string;
+      scope?: string;
+      type?: string;
+      category?: string;
+    },
+  ) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { householdId: true },
+    });
+
+    const householdId = user?.householdId || null;
+    const dateFilter = this.buildDateFilter(filters);
+
+    // Regra estrita de privacidade (ADR-004): NUNCA incluir PRIVATE de outro usuário,
+    // mesmo quando sharePrivateExpenses=true estiver ativo no parceiro.
+    let scopeWhere: any;
+    if (filters?.scope === 'PRIVATE') {
+      scopeWhere = { userId, scope: RecordScope.PRIVATE };
+    } else if (filters?.scope === 'SHARED') {
+      if (!householdId) {
+        return {
+          items: [],
+          meta: {
+            periodLabel: this.buildPeriodLabel(filters),
+            scopeLabel: 'Compartilhado',
+            typeLabel: this.buildTypeLabel(filters?.type),
+            totalIncome: 0,
+            totalExpense: 0,
+            balance: 0,
+            totalPrivate: 0,
+            totalShared: 0,
+          },
+        };
+      }
+      scopeWhere = { householdId, scope: RecordScope.SHARED };
+    } else {
+      scopeWhere = householdId
+        ? {
+            OR: [
+              { userId, scope: RecordScope.PRIVATE },
+              { householdId, scope: RecordScope.SHARED },
+            ],
+          }
+        : { userId, scope: RecordScope.PRIVATE };
+    }
+
+    const typeFilter =
+      filters?.type === 'EXPENSE' || filters?.type === 'INCOME' ? filters.type : undefined;
+
+    const where: any = {
+      ...scopeWhere,
+      ...(dateFilter && { date: dateFilter }),
+      ...(typeFilter && { type: typeFilter }),
+      ...(filters?.category && { category: filters.category }),
+    };
+
+    const expenses = await this.prisma.expense.findMany({
+      where,
+      orderBy: { date: 'desc' },
+      include: {
+        user: { select: { id: true, name: true } },
+        paidBy: { select: { id: true, name: true } },
+      },
+    });
+
+    let totalIncome = 0;
+    let totalExpense = 0;
+    let totalPrivate = 0;
+    let totalShared = 0;
+
+    const items = expenses.map((exp) => {
+      const amount = Number(exp.amount);
+      if (exp.type === TransactionType.INCOME) {
+        totalIncome += amount;
+      } else {
+        totalExpense += amount;
+        if (exp.scope === RecordScope.PRIVATE) totalPrivate += amount;
+        else totalShared += amount;
+      }
+
+      return {
+        id: exp.id,
+        description: exp.description,
+        amount,
+        type: exp.type,
+        category: exp.category,
+        date: exp.date,
+        scope: exp.scope,
+        paidByName: exp.paidBy?.name || exp.user?.name || null,
+        authorName: exp.user?.name || null,
+        installmentNumber: exp.installmentNumber,
+        totalInstallments: exp.totalInstallments,
+      };
+    });
+
+    return {
+      items,
+      meta: {
+        periodLabel: this.buildPeriodLabel(filters),
+        scopeLabel:
+          filters?.scope === 'PRIVATE'
+            ? 'Privado (seu)'
+            : filters?.scope === 'SHARED'
+              ? 'Compartilhado (casa)'
+              : 'Todos (seus privados + compartilhados)',
+        typeLabel: this.buildTypeLabel(filters?.type),
+        totalIncome,
+        totalExpense,
+        balance: totalIncome - totalExpense,
+        totalPrivate,
+        totalShared,
+      },
+    };
+  }
+
+  private buildPeriodLabel(filters?: { month?: string; startDate?: string; endDate?: string }): string {
+    if (filters?.startDate || filters?.endDate) {
+      return `${filters.startDate || '...'} até ${filters.endDate || '...'}`;
+    }
+    if (filters?.month) {
+      return filters.month;
+    }
+    return 'Todos os períodos';
+  }
+
+  private buildTypeLabel(type?: string): string {
+    if (type === 'EXPENSE') return 'Apenas Gastos';
+    if (type === 'INCOME') return 'Apenas Ganhos';
+    return 'Gastos e Ganhos';
+  }
+
+  async getHouseholdImportContext(userId: string): Promise<{
+    hasHousehold: boolean;
+    householdId: string | null;
+    members: Array<{ id: string; name: string; email: string }>;
+  }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, name: true, email: true, householdId: true },
+    });
+
+    if (!user) {
+      throw new NotFoundException('Usuário não encontrado');
+    }
+
+    if (!user.householdId) {
+      return {
+        hasHousehold: false,
+        householdId: null,
+        members: [{ id: user.id, name: user.name, email: user.email }],
+      };
+    }
+
+    const members = await this.prisma.user.findMany({
+      where: { householdId: user.householdId },
+      select: { id: true, name: true, email: true },
+    });
+
+    return {
+      hasHousehold: true,
+      householdId: user.householdId,
+      members,
+    };
+  }
+
+  async findDuplicateIndex(
+    userId: string,
+    householdId: string | null,
+    minDate: Date,
+    maxDate: Date,
+    buildSignature: (isoDate: string, amount: number, description: string) => string,
+  ): Promise<Map<string, string>> {
+    const scopeWhere = householdId
+      ? {
+          OR: [
+            { userId, scope: RecordScope.PRIVATE },
+            { householdId, scope: RecordScope.SHARED },
+          ],
+        }
+      : { userId, scope: RecordScope.PRIVATE };
+
+    const existing = await this.prisma.expense.findMany({
+      where: {
+        ...scopeWhere,
+        date: { gte: minDate, lte: maxDate },
+      },
+      select: {
+        id: true,
+        date: true,
+        amount: true,
+        description: true,
+      },
+    });
+
+    const map = new Map<string, string>();
+    for (const row of existing) {
+      const sig = buildSignature(row.date.toISOString(), Number(row.amount), row.description);
+      if (!map.has(sig)) {
+        map.set(sig, row.id);
+      }
+    }
+    return map;
+  }
+
+  async commitImportedExpenses(
+    userId: string,
+    rawDto: CommitExpensesImportDto,
+  ): Promise<CommitExpensesImportResponseDto> {
+    const parsed = CommitExpensesImportDtoSchema.safeParse(rawDto);
+    if (!parsed.success) {
+      throw new BadRequestException(parsed.error.issues[0]?.message || 'Dados de importação inválidos.');
+    }
+
+    const dto = parsed.data;
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, name: true, householdId: true },
+    });
+
+    if (!user) {
+      throw new NotFoundException('Usuário não encontrado');
+    }
+
+    const householdMembers = user.householdId
+      ? await this.prisma.user.findMany({
+          where: { householdId: user.householdId },
+          select: { id: true },
+        })
+      : [{ id: userId }];
+
+    const allowedMemberIds = new Set(householdMembers.map((m) => m.id));
+    allowedMemberIds.add(userId);
+
+    const preparedItems = dto.items.map((item) => {
+      const parsedDate = new Date(item.date);
+      if (isNaN(parsedDate.getTime())) {
+        throw new BadRequestException(`Data inválida no lançamento "${item.description}".`);
+      }
+
+      const effectiveScope =
+        item.scope === RecordScope.SHARED && user.householdId
+          ? RecordScope.SHARED
+          : RecordScope.PRIVATE;
+
+      let effectivePaidBy = userId;
+      if (effectiveScope === RecordScope.SHARED && item.paidByUserId) {
+        if (!allowedMemberIds.has(item.paidByUserId)) {
+          throw new ForbiddenException('Pagador informado não pertence ao seu espaço compartilhado.');
+        }
+        effectivePaidBy = item.paidByUserId;
+      }
+
+      return {
+        description: item.description.trim(),
+        amount: Number(item.amount.toFixed(2)),
+        type: item.type,
+        category: item.category,
+        scope: effectiveScope,
+        date: parsedDate,
+        rawSource: dto.source,
+        userId,
+        paidByUserId: effectivePaidBy,
+        householdId: effectiveScope === RecordScope.SHARED ? user.householdId : null,
+      };
+    });
+
+    const createdRecords = await this.prisma.$transaction(async (tx) => {
+      const results = [];
+      for (const data of preparedItems) {
+        const created = await tx.expense.create({
+          data: {
+            description: data.description,
+            amount: data.amount,
+            type: data.type as any,
+            category: data.category as any,
+            scope: data.scope as any,
+            date: data.date,
+            rawSource: data.rawSource,
+            userId: data.userId,
+            paidByUserId: data.paidByUserId,
+            householdId: data.householdId,
+          },
+          include: {
+            user: { select: { id: true, name: true } },
+            paidBy: { select: { id: true, name: true } },
+          },
+        });
+        results.push(created);
+      }
+      return results;
+    });
+
+    let sharedCount = 0;
+    let privateCount = 0;
+    let sharedTotalAmount = 0;
+
+    for (const rec of createdRecords) {
+      if (rec.scope === RecordScope.SHARED) {
+        sharedCount++;
+        sharedTotalAmount += Number(rec.amount);
+      } else {
+        privateCount++;
+      }
+    }
+
+    if (createdRecords.length > 0) {
+      this.realtimeService.emit({
+        type: 'EXPENSE_CREATED',
+        userId,
+        householdId: sharedCount > 0 ? user.householdId : null,
+        data: {
+          origin: dto.source,
+          createdCount: createdRecords.length,
+          latest: this.mapExpense(createdRecords[0]),
+        },
+      });
+    }
+
+    if (sharedCount > 0 && user.householdId) {
+      const formattedTotal = sharedTotalAmount.toLocaleString('pt-BR', {
+        style: 'currency',
+        currency: 'BRL',
+      });
+      await this.notificationsService.notifyHouseholdPartners({
+        actorUserId: userId,
+        householdId: user.householdId,
+        type: NotificationType.SHARED_EXPENSE_CREATED,
+        title: '📊 Planilha de Gastos Importada',
+        body: `${user.name || 'Seu par'} importou ${sharedCount} lançamento${sharedCount > 1 ? 's' : ''} compartilhado${sharedCount > 1 ? 's' : ''} (${formattedTotal}).`,
+        deepLink: '/(tabs)/expenses',
+        metadata: {
+          source: dto.source,
+          sharedCount,
+          sharedTotalAmount,
+        },
+      });
+    }
+
+    return {
+      createdCount: createdRecords.length,
+      sharedCount,
+      privateCount,
+      skippedCount: 0,
+    };
   }
 
   private mapExpense(exp: any) {

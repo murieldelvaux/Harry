@@ -1,6 +1,11 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { Platform } from 'react-native';
 import { apiClient } from '../services/api';
 import { queryKeys } from '../services/queryKeys';
+import {
+  downloadBlobOrShare,
+  extractFileNameFromHeaders,
+} from '../utils/fileDownload';
 import {
   ExpensesListResponseDto,
   CreateExpenseDto,
@@ -10,6 +15,15 @@ import {
   SettlementDto,
   CreateSettlementDto,
   ExpenseAnalyticsDto,
+  ExportExpensesQueryDto,
+  ExportGoogleSheetsDto,
+  ExportGoogleSheetsResponseDto,
+  ImportExpensesPreviewResponseDto,
+  ImportGoogleSheetsPreviewDto,
+  CommitExpensesImportDto,
+  CommitExpensesImportResponseDto,
+  ColumnMappingDto,
+  RecordScope,
 } from '../../../packages/shared/src';
 
 export function useExpenses(filters: {
@@ -227,5 +241,139 @@ export function useExpenseAnalytics(params: {
     analytics: analyticsQuery.data || null,
     isLoadingAnalytics: analyticsQuery.isLoading,
     refetchAnalytics: analyticsQuery.refetch,
+  };
+}
+
+export interface PickedSpreadsheetFile {
+  uri?: string;
+  name: string;
+  mimeType?: string;
+  file?: File;
+}
+
+export function useExpenseSpreadsheet() {
+  const queryClient = useQueryClient();
+
+  const exportFileMutation = useMutation({
+    mutationFn: async (params: ExportExpensesQueryDto) => {
+      const response = await apiClient.get('/expenses/export', {
+        params,
+        responseType: 'blob',
+      });
+      const ext = params.format === 'csv' ? 'csv' : 'xlsx';
+      const fallback = `nexo-gastos-${params.month || 'periodo'}.${ext}`;
+      const fileName = extractFileNameFromHeaders(response.headers, fallback);
+      const mimeType =
+        params.format === 'csv'
+          ? 'text/csv;charset=utf-8'
+          : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+      await downloadBlobOrShare({
+        data: response.data,
+        fileName,
+        mimeType,
+      });
+      return { fileName };
+    },
+  });
+
+  const downloadTemplateMutation = useMutation({
+    mutationFn: async () => {
+      const response = await apiClient.get('/expenses/import/template', {
+        responseType: 'blob',
+      });
+      const fileName = extractFileNameFromHeaders(response.headers, 'nexo-modelo-gastos.xlsx');
+      await downloadBlobOrShare({
+        data: response.data,
+        fileName,
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      return { fileName };
+    },
+  });
+
+  const exportGoogleSheetsMutation = useMutation({
+    mutationFn: async (dto: ExportGoogleSheetsDto) => {
+      const { data } = await apiClient.post<ExportGoogleSheetsResponseDto>(
+        '/expenses/export/google-sheets',
+        dto,
+      );
+      return data;
+    },
+  });
+
+  const previewFileMutation = useMutation({
+    mutationFn: async (params: {
+      file: PickedSpreadsheetFile;
+      sheetName?: string;
+      defaultScope?: RecordScope;
+      columnMapping?: ColumnMappingDto;
+    }) => {
+      const formData = new FormData();
+      if (Platform.OS === 'web' && params.file.file) {
+        formData.append('file', params.file.file, params.file.name);
+      } else if (params.file.uri) {
+        formData.append('file', {
+          uri: params.file.uri,
+          name: params.file.name,
+          type:
+            params.file.mimeType ||
+            (params.file.name.endsWith('.csv')
+              ? 'text/csv'
+              : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),
+        } as any);
+      } else {
+        throw new Error('Arquivo inválido selecionado.');
+      }
+
+      if (params.sheetName) formData.append('sheetName', params.sheetName);
+      if (params.defaultScope) formData.append('defaultScope', params.defaultScope);
+      if (params.columnMapping) {
+        formData.append('columnMapping', JSON.stringify(params.columnMapping));
+      }
+
+      const { data } = await apiClient.post<ImportExpensesPreviewResponseDto>(
+        '/expenses/import/preview',
+        formData,
+      );
+      return data;
+    },
+  });
+
+  const previewGoogleSheetsMutation = useMutation({
+    mutationFn: async (dto: ImportGoogleSheetsPreviewDto) => {
+      const { data } = await apiClient.post<ImportExpensesPreviewResponseDto>(
+        '/expenses/import/google-sheets/preview',
+        dto,
+      );
+      return data;
+    },
+  });
+
+  const commitImportMutation = useMutation({
+    mutationFn: async (dto: CommitExpensesImportDto) => {
+      const { data } = await apiClient.post<CommitExpensesImportResponseDto>(
+        '/expenses/import/commit',
+        dto,
+      );
+      return data;
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.expenses.all });
+    },
+  });
+
+  return {
+    exportSpreadsheetFile: exportFileMutation.mutateAsync,
+    isExportingFile: exportFileMutation.isPending,
+    downloadTemplate: downloadTemplateMutation.mutateAsync,
+    isDownloadingTemplate: downloadTemplateMutation.isPending,
+    exportToGoogleSheets: exportGoogleSheetsMutation.mutateAsync,
+    isExportingGoogleSheets: exportGoogleSheetsMutation.isPending,
+    previewFileImport: previewFileMutation.mutateAsync,
+    isPreviewingFile: previewFileMutation.isPending,
+    previewGoogleSheetsImport: previewGoogleSheetsMutation.mutateAsync,
+    isPreviewingGoogleSheets: previewGoogleSheetsMutation.isPending,
+    commitImport: commitImportMutation.mutateAsync,
+    isCommittingImport: commitImportMutation.isPending,
   };
 }

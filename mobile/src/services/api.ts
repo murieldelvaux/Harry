@@ -149,6 +149,9 @@ apiClient.interceptors.request.use(async (config) => {
     if (token && config.headers) {
       config.headers.Authorization = `Bearer ${token}`;
     }
+    if (typeof FormData !== 'undefined' && config.data instanceof FormData && config.headers) {
+      delete config.headers['Content-Type'];
+    }
   } catch (error) {
     console.warn('Erro ao ler token', error);
   }

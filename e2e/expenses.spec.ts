@@ -202,4 +202,77 @@ test.describe('Financeiro & Lançamentos (Expenses)', () => {
     await page.getByText('Salvar Alterações').first().click();
     await expect(page.getByText(/15 de/i).first()).toBeVisible();
   });
+
+  test('deve exportar gastos para Excel (.xlsx), CSV (.csv) e Google Planilhas', async ({ page }) => {
+    await page.getByTestId('open-export-modal-btn').click();
+    await expect(page.getByText('Exportar Lançamentos').first()).toBeVisible();
+
+    const xlsxDownloadPromise = page.waitForEvent('download');
+    await page.getByTestId('export-xlsx-btn').click();
+    const xlsxDownload = await xlsxDownloadPromise;
+    expect(xlsxDownload.suggestedFilename()).toContain('.xlsx');
+
+    const csvDownloadPromise = page.waitForEvent('download');
+    await page.getByTestId('export-csv-btn').click();
+    const csvDownload = await csvDownloadPromise;
+    expect(csvDownload.suggestedFilename()).toContain('.csv');
+
+    await page.getByTestId('export-gsheets-btn').click();
+    await expect(page.getByTestId('open-exported-gsheet-link')).toBeVisible();
+  });
+
+  test('deve exibir ação de autorização quando Google Planilhas exigir novo escopo OAuth', async ({ page }) => {
+    await setupMockApi(page, { googleSheetsReauthRequired: true });
+    await page.goto('/expenses');
+    await page.waitForLoadState('networkidle');
+
+    await page.getByTestId('open-export-modal-btn').click();
+    await page.getByTestId('export-gsheets-btn').click();
+
+    await expect(page.getByTestId('authorize-gsheets-export-btn')).toBeVisible();
+  });
+
+  test('deve baixar modelo e importar arquivo com pré-visualização, alerta de duplicata e commit', async ({ page }) => {
+    await page.getByTestId('open-import-modal-btn').click();
+    await expect(page.getByText('Importar Planilha').first()).toBeVisible();
+
+    const templatePromise = page.waitForEvent('download');
+    await page.getByTestId('download-template-btn').click();
+    const templateDownload = await templatePromise;
+    expect(templateDownload.suggestedFilename()).toBe('nexo-modelo-gastos.xlsx');
+
+    await page.getByTestId('import-file-input').setInputFiles({
+      name: 'gastos-teste.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from('Data;Descrição;Valor\n09/12/2026;Padaria Importada;34,50'),
+    });
+
+    await expect(page.getByText('Revisar Lançamentos').first()).toBeVisible();
+    await expect(page.getByText('Padaria Importada').first()).toBeVisible();
+    await expect(page.getByText(/Possível duplicata detectada/i).first()).toBeVisible();
+    await expect(page.getByText(/Válidos: 1/i).first()).toBeVisible();
+
+    await page.getByTestId('confirm-import-btn').click();
+    await expect(page.getByTestId('import-result-card')).toBeVisible();
+    await page.getByTestId('finish-import-btn').click();
+
+    await expect(page.getByText('Padaria Importada').first()).toBeVisible();
+  });
+
+  test('deve importar gastos a partir de link do Google Planilhas com pré-visualização', async ({ page }) => {
+    await page.getByTestId('open-import-modal-btn').click();
+    await page.getByTestId('import-source-gsheets-tab').click();
+
+    await page
+      .getByTestId('gsheets-url-input')
+      .fill('https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit');
+    await page.getByTestId('preview-gsheets-btn').click();
+
+    await expect(page.getByText('Farmácia Google Sheets').first()).toBeVisible();
+    await page.getByTestId('confirm-import-btn').click();
+    await expect(page.getByTestId('import-result-card')).toBeVisible();
+    await page.getByTestId('finish-import-btn').click();
+
+    await expect(page.getByText('Farmácia Google Sheets').first()).toBeVisible();
+  });
 });

@@ -19,6 +19,8 @@ import { EmptyState } from '../../src/components/EmptyState';
 import { CalendarRangePickerModal } from '../../src/components/CalendarRangePickerModal';
 import { CalendarDatePicker } from '../../src/components/CalendarDatePicker';
 import { PartnerSelect } from '../../src/components/PartnerSelect';
+import { ExpenseExportModal } from '../../src/components/ExpenseExportModal';
+import { ExpenseImportModal } from '../../src/components/ExpenseImportModal';
 import { useTheme } from '../../src/theme/ThemeContext';
 import { AppHeader } from '../../src/components/AppHeader';
 import { useExpenses, useExpenseSettlements, useExpenseAnalytics } from '../../src/hooks/useExpenses';
@@ -93,6 +95,8 @@ export default function ExpensesScreen() {
   const [createModalVisible, setCreateModalVisible] = useState(false);
   const [editModalVisible, setEditModalVisible] = useState(false);
   const [editingExpense, setEditingExpense] = useState<ExpenseDto | null>(null);
+  const [exportModalVisible, setExportModalVisible] = useState(false);
+  const [importModalVisible, setImportModalVisible] = useState(false);
 
   // Form State (Create / Edit)
   const [description, setDescription] = useState('');
@@ -517,8 +521,8 @@ export default function ExpensesScreen() {
       <AppHeader title="Harry" subtitle="Financeiro & Extrato" />
 
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
-        {/* TÍTULO & BOTÃO NOVO GASTO */}
-        <View style={styles.headerTop}>
+        {/* TÍTULO & AÇÕES DE PLANILHA */}
+        <View style={[styles.headerTop, { flexWrap: 'wrap', gap: 10 }]}>
           <View>
             <Text style={[styles.title, { color: theme.textPrimary }]}>Financeiro & Extrato</Text>
             <Text style={[styles.subtitle, { color: theme.textSecondary }]}>
@@ -526,6 +530,36 @@ export default function ExpensesScreen() {
                 ? `${MONTH_NAMES[selectedMonth - 1]} de ${selectedYear}`
                 : 'Período customizado'}
             </Text>
+          </View>
+
+          <View style={styles.spreadsheetActionsRow}>
+            <TouchableOpacity
+              testID="open-export-modal-btn"
+              onPress={() => setExportModalVisible(true)}
+              activeOpacity={0.8}
+              style={[
+                styles.spreadsheetActionBtn,
+                { backgroundColor: theme.surface, borderColor: theme.border },
+              ]}
+            >
+              <Text style={[styles.spreadsheetActionText, { color: theme.textPrimary }]}>
+                📤 Exportar
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              testID="open-import-modal-btn"
+              onPress={() => setImportModalVisible(true)}
+              activeOpacity={0.8}
+              style={[
+                styles.spreadsheetActionBtn,
+                { backgroundColor: theme.primaryLight, borderColor: theme.primary },
+              ]}
+            >
+              <Text style={[styles.spreadsheetActionText, { color: theme.primary }]}>
+                📥 Importar
+              </Text>
+            </TouchableOpacity>
           </View>
         </View>
 
@@ -2695,6 +2729,34 @@ export default function ExpensesScreen() {
           </SafeAreaView>
         </View>
       </Modal>
+
+      <ExpenseExportModal
+        visible={exportModalVisible}
+        onClose={() => setExportModalVisible(false)}
+        periodLabel={
+          filterMode === 'MONTH'
+            ? `${MONTH_NAMES[selectedMonth - 1]} de ${selectedYear}`
+            : appliedPeriod.start || appliedPeriod.end
+              ? `${appliedPeriod.start || '...'} até ${appliedPeriod.end || '...'}`
+              : 'Período customizado'
+        }
+        filters={{
+          ...(filterMode === 'MONTH'
+            ? { month: currentMonthStr }
+            : {
+                ...(appliedPeriod.start ? { startDate: appliedPeriod.start } : {}),
+                ...(appliedPeriod.end ? { endDate: appliedPeriod.end } : {}),
+              }),
+          ...(activeScope === 'SHARED' || activeScope === 'PRIVATE' ? { scope: activeScope } : {}),
+          ...(activeType !== 'ALL' ? { type: activeType } : {}),
+        }}
+      />
+
+      <ExpenseImportModal
+        visible={importModalVisible}
+        onClose={() => setImportModalVisible(false)}
+        hasHousehold={!!user?.householdId}
+      />
     </SafeAreaView>
   );
 }
@@ -2713,6 +2775,21 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 16,
+  },
+  spreadsheetActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  spreadsheetActionBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  spreadsheetActionText: {
+    fontSize: 12.5,
+    fontWeight: '700',
   },
   title: {
     fontSize: 22,

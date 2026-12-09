@@ -33,6 +33,7 @@ export interface SetupMockApiOptions {
   tasks?: any[];
   shoppingItems?: any[];
   calendarEvents?: any[];
+  googleSheetsReauthRequired?: boolean;
 }
 
 export const defaultMockUser: MockUser = {
@@ -478,6 +479,220 @@ export async function setupMockApi(page: Page, options: SetupMockApiOptions = {}
       };
       expenses.unshift(newExpense);
       return route.fulfill({ status: 201, json: newExpense });
+    }
+
+    if (pathname === '/expenses/export' && method === 'GET') {
+      const format = url.searchParams.get('format') || 'xlsx';
+      if (format === 'csv') {
+        return route.fulfill({
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="nexo-gastos-mock.csv"',
+          },
+          body: '\uFEFFData;Descrição;Valor;Tipo;Categoria;Escopo\r\n09/12/2026;Supermercado Mensal;450,00;Gasto;Mercado;Compartilhado',
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'Content-Disposition': 'attachment; filename="nexo-gastos-mock.xlsx"',
+        },
+        body: Buffer.from('PK\x03\x04mock-xlsx-export'),
+      });
+    }
+
+    if (pathname === '/expenses/import/template' && method === 'GET') {
+      return route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'Content-Disposition': 'attachment; filename="nexo-modelo-gastos.xlsx"',
+        },
+        body: Buffer.from('PK\x03\x04mock-xlsx-template'),
+      });
+    }
+
+    if (pathname === '/expenses/export/google-sheets' && method === 'POST') {
+      if (options.googleSheetsReauthRequired) {
+        return route.fulfill({
+          status: 403,
+          json: {
+            code: 'GOOGLE_SHEETS_REAUTH_REQUIRED',
+            message: 'Autorize o acesso ao Google Planilhas na sua conta Google para continuar.',
+          },
+        });
+      }
+      const body = route.request().postDataJSON() || {};
+      return route.fulfill({
+        status: 201,
+        json: {
+          spreadsheetId: 'mock-gsheet-1234567890',
+          spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/mock-gsheet-1234567890/edit',
+          title: body.title || 'Nexo Finanças — Dezembro 2026',
+          exportedCount: expenses.length,
+        },
+      });
+    }
+
+    if (pathname === '/expenses/import/preview' && method === 'POST') {
+      const todayIso = new Date().toISOString().slice(0, 10) + 'T12:00:00.000Z';
+      return route.fulfill({
+        status: 200,
+        json: {
+          source: 'csv_import',
+          fileName: 'gastos-teste.csv',
+          selectedSheet: 'CSV',
+          availableSheets: ['CSV'],
+          availableColumns: ['Data', 'Descrição', 'Valor', 'Tipo', 'Categoria', 'Escopo'],
+          detectedMapping: {
+            date: 'Data',
+            description: 'Descrição',
+            amount: 'Valor',
+            type: 'Tipo',
+            category: 'Categoria',
+            scope: 'Escopo',
+          },
+          rows: [
+            {
+              rowNumber: 2,
+              date: todayIso,
+              description: 'Padaria Importada',
+              amount: 34.5,
+              type: TransactionType.EXPENSE,
+              category: 'FOOD_MARKET',
+              scope: RecordScope.SHARED,
+              paidByUserId: currentUser?.id,
+              paidByName: currentUser?.name,
+              status: 'VALID',
+              errors: [],
+              warnings: [],
+              isDuplicate: false,
+              duplicateOfExpenseId: null,
+            },
+            {
+              rowNumber: 3,
+              date: todayIso,
+              description: 'Supermercado Mensal',
+              amount: 450.0,
+              type: TransactionType.EXPENSE,
+              category: 'FOOD_MARKET',
+              scope: RecordScope.SHARED,
+              paidByUserId: currentUser?.id,
+              paidByName: currentUser?.name,
+              status: 'WARNING',
+              errors: [],
+              warnings: ['Possível duplicata de lançamento já existente'],
+              isDuplicate: true,
+              duplicateOfExpenseId: 'exp-1',
+            },
+            {
+              rowNumber: 4,
+              date: null,
+              description: 'Linha Inválida',
+              amount: 0,
+              type: TransactionType.EXPENSE,
+              category: 'OTHER',
+              scope: RecordScope.PRIVATE,
+              status: 'ERROR',
+              errors: ['Data inválida ou ausente', 'Valor inválido ou zerado'],
+              warnings: [],
+              isDuplicate: false,
+              duplicateOfExpenseId: null,
+            },
+          ],
+          summary: {
+            totalRows: 3,
+            validCount: 1,
+            warningCount: 1,
+            errorCount: 1,
+            duplicateCount: 1,
+            totalExpenseAmount: 484.5,
+            totalIncomeAmount: 0,
+          },
+        },
+      });
+    }
+
+    if (pathname === '/expenses/import/google-sheets/preview' && method === 'POST') {
+      const todayIso = new Date().toISOString().slice(0, 10) + 'T12:00:00.000Z';
+      return route.fulfill({
+        status: 200,
+        json: {
+          source: 'google_sheets_import',
+          spreadsheetId: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms',
+          spreadsheetTitle: 'Planilha Gastos Casa',
+          selectedSheet: 'Lançamentos',
+          availableSheets: ['Lançamentos', 'Resumo'],
+          availableColumns: ['Data', 'Descrição', 'Valor', 'Tipo', 'Categoria', 'Escopo'],
+          detectedMapping: {
+            date: 'Data',
+            description: 'Descrição',
+            amount: 'Valor',
+            type: 'Tipo',
+            category: 'Categoria',
+            scope: 'Escopo',
+          },
+          rows: [
+            {
+              rowNumber: 2,
+              date: todayIso,
+              description: 'Farmácia Google Sheets',
+              amount: 92.8,
+              type: TransactionType.EXPENSE,
+              category: 'HEALTH',
+              scope: RecordScope.PRIVATE,
+              paidByUserId: currentUser?.id,
+              paidByName: currentUser?.name,
+              status: 'VALID',
+              errors: [],
+              warnings: [],
+              isDuplicate: false,
+              duplicateOfExpenseId: null,
+            },
+          ],
+          summary: {
+            totalRows: 1,
+            validCount: 1,
+            warningCount: 0,
+            errorCount: 0,
+            duplicateCount: 0,
+            totalExpenseAmount: 92.8,
+            totalIncomeAmount: 0,
+          },
+        },
+      });
+    }
+
+    if (pathname === '/expenses/import/commit' && method === 'POST') {
+      const body = route.request().postDataJSON();
+      const items = Array.isArray(body?.items) ? body.items : [];
+      let sharedCount = 0;
+      let privateCount = 0;
+
+      for (const item of items) {
+        if (item.scope === RecordScope.SHARED) sharedCount++;
+        else privateCount++;
+
+        expenses.unshift({
+          id: `exp-imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          ...item,
+          rawSource: body.source,
+          userId: currentUser?.id,
+          householdId: item.scope === RecordScope.SHARED ? currentUser?.householdId : null,
+        });
+      }
+
+      return route.fulfill({
+        status: 201,
+        json: {
+          createdCount: items.length,
+          sharedCount,
+          privateCount,
+          skippedCount: 0,
+        },
+      });
     }
 
     if (pathname.match(/^\/expenses\/[a-zA-Z0-9_-]+$/) && method === 'PATCH') {
